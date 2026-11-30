@@ -263,6 +263,9 @@ async function _forwardToCrmReply({ phone, ticketNumber, body, kind }) {
 
 const USERS_DB_PATH = process.env.HW_WA_USERS_DB || '/var/lib/hw-whatsapp-bot/wa-users.json';
 const AUTH_DIR = process.env.HW_WA_AUTH_DIR || '/var/lib/hw-whatsapp-bot/auth';
+// SEND_DOCUMENT_01DEC2026: the only folder /send may attach documents from.
+const BOT_OUTBOX_DIR = process.env.HW_WA_OUTBOX_DIR || '/var/lib/hw-whatsapp-bot/outbox';
+try { fs.mkdirSync(BOT_OUTBOX_DIR, { recursive: true }); } catch (_) {}
 const QR_PNG = process.env.HW_WA_QR_PNG || '/var/log/hw-whatsapp-bot/last-qr.png';
 const PAIR_CODE_FILE = '/var/log/hw-whatsapp-bot/last-pairing-code.txt';
 
@@ -972,6 +975,24 @@ const bot = {
   async sendMessage(chatId, text, opts = {}) {
     if (!_sock || !_connected) throw new Error('WhatsApp socket not connected');
     const r = await _sock.sendMessage(_toJid(chatId), { text: _waSafe(text) });
+    return { message_id: r?.key?.id };
+  },
+  // SEND_DOCUMENT_01DEC2026 (COO 1 Dec 2026): send a PDF/Excel file to a staff member.
+  // Only files inside BOT_OUTBOX_DIR can be sent, so the local API can never be used to
+  // ship an arbitrary server file out over WhatsApp.
+  async sendDocument(chatId, filePath, opts = {}) {
+    if (!_sock || !_connected) throw new Error('WhatsApp socket not connected');
+    const real = fs.realpathSync(String(filePath || ''));
+    const box = fs.realpathSync(BOT_OUTBOX_DIR);
+    if (!real.startsWith(box + path.sep)) throw new Error('document must be inside the bot outbox folder');
+    const ext = path.extname(real).toLowerCase();
+    const MIME = { '.pdf': 'application/pdf', '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', '.csv': 'text/csv', '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' };
+    if (!MIME[ext]) throw new Error(`document type ${ext} not allowed`);
+    const r = await _sock.sendMessage(_toJid(chatId), {
+      document: fs.readFileSync(real), mimetype: MIME[ext],
+      fileName: opts.fileName || path.basename(real),
+      caption: opts.caption ? _waSafe(opts.caption) : undefined,
+    });
     return { message_id: r?.key?.id };
   },
   async sendPhoto(chatId, image, opts = {}) {
@@ -2972,7 +2993,7 @@ app.post('/send', async (req, res) => {
   // photo + follow-up text message.
   // WA_CRM_REPLY_25MAY2026 accept ticket_number so future quoted
   // replies can be mapped back to the ticket.
-  const { to, message, image, ticket_number } = req.body || {};
+  const { to, message, image, ticket_number, document, fileName } = req.body || {}; // SEND_DOCUMENT_01DEC2026
   if (!to || !message) return res.status(400).json({ error: '`to` and `message` required' });
 
   // `to` may be: (a) a phone number (look up registered user),
@@ -3029,7 +3050,10 @@ app.post('/send', async (req, res) => {
   for (const r of recipients) {
     try {
       let sent;
-      if (image && typeof image === 'string') {
+      if (document && typeof document === 'string') {
+        // SEND_DOCUMENT_01DEC2026: the file goes with `message` as its caption.
+        sent = await bot.sendDocument((r.jid || r.chatId || r.phone), document, { caption: String(message), fileName });
+      } else if (image && typeof image === 'string') {
         // Photo with caption; if message exceeds Telegram's 1024-char
         // caption limit, send the photo with no caption and follow up
         // with the full text in a separate message.
