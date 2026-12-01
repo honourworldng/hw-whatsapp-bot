@@ -16,12 +16,12 @@ const KEEP_MS = 7 * 24 * 3600 * 1000;
 const COO_PHONE = '2347031095864';
 const OUTCOME_RX = /\b(done|delivered|success\w*|sent|revers\w*|refund\w*|fail\w*|resen\w*|retr\w*|declin\w*|invalid|insufficient|cannot|can'?t|unable|not\s+available|error\w*|check\w*|confirm\w*)\b|\?/i;
 const BARE_ACK_RX = /^\s*(yes|yeah|yea|yep|yes sir|yes ma|ok|okay|ok sir|okay sir|noted|alright|sure|fine|cool|thanks|thank you|thank u|seen|👍|👌|🙏|✅)[\s.!🙏👍]*$/i; // BILLER_CONVERSATION_AWARE_18NOV2026
-const ORDER_ROUTES = ['ringo', 'cash2bill', 'vtuplug', 'mdollas', 'merrybills', 'autosync'];
-const TEAM_NAMES = { ringo: 'Ringo', cash2bill: 'Cash2bill', vtuplug: 'VTUplug', mdollas: 'Mdollas', merrybills: 'Merrybills', autosync: 'AutoSync', palmpay: 'PalmPay', monnify: 'Monnify', smartbox: 'JB Stores' };
+const ORDER_ROUTES = ['ringo', 'cash2bill', 'vtuplug', 'mdollas', 'merrybills', 'autosync', 'mcd']; // MCD_ROUTE_01DEC2026 (COO 1 Dec: bot added to the MCD group)
+const TEAM_NAMES = { ringo: 'Ringo', cash2bill: 'Cash2bill', vtuplug: 'VTUplug', mdollas: 'Mdollas', merrybills: 'Merrybills', autosync: 'AutoSync', mcd: 'MCD', palmpay: 'PalmPay', monnify: 'Monnify', smartbox: 'JB Stores' };
 const NOTICE_RX = /\b(down|downtime|maintenance|restored|back up|resolved|fixed|delay(ed)?|slow|glitch|outage|issue|unavailable|not available|suspend(ed)?|price|pricing|rate|plan|new code|discontinu|migrat|upgrade|server|network)\b/i;
 const LABEL = {
   ringo: 'RINGO', cash2bill: 'CASH2BILL', vtuplug: 'VTUPLUG', mdollas: 'MDOLLAS',
-  merrybills: 'MERRYBILLS', autosync: 'AUTOSYNC', admin: 'HW ADMIN',
+  merrybills: 'MERRYBILLS', autosync: 'AUTOSYNC', mcd: 'MCD', admin: 'HW ADMIN',
   palmpay: 'PALMPAY', monnify: 'MONNIFY', kyc: 'SAMJI (webmail and KYC)', smartbox: 'SMARTBOX (JB Stores)',
 };
 
@@ -234,7 +234,7 @@ function _thanks(m, what) {
 // The reply text is written by the model from the facts (our record for each ref + their message),
 // with hard post-checks. Any failure, timeout or rule break falls back to a plain template.
 const _HWBOT = (() => { try { const st = fs.statSync(process.env.HW_WA_HWBOT_HOME || '/home/hwbot'); return { uid: st.uid, gid: st.gid, home: process.env.HW_WA_HWBOT_HOME || '/home/hwbot' }; } catch (_) { return null; } })();
-const _BANNED_REPLY_RX = /(control\.honourworld|https?:\/\/|\bteam\b[,.!]?\s*$|\b(mdollas|vtu ?plug|ringo|cash ?2 ?bill|merry ?bills|auto ?sync) team\b|\bas an ai\b|\bassistant\b|\bi am an? (bot|ai)\b|our team has been informed|\bai\b)/im;
+const _BANNED_REPLY_RX = /(control\.honourworld|https?:\/\/|\bteam\b[,.!]?\s*$|\b(mdollas|vtu ?plug|ringo|cash ?2 ?bill|merry ?bills|auto ?sync|mcd) team\b|\bas an ai\b|\bassistant\b|\bi am an? (bot|ai)\b|our team has been informed|\bai\b)/im;
 function _composeBillerReply({ who, text, facts, route }) {
   return new Promise((resolve) => {
     if (!_HWBOT) return resolve('');
@@ -600,7 +600,7 @@ export async function handleRouteInbound(m) {
 // HARD RULE (COO): nothing biller-related ever reaches the Channel: the Channel text is built only
 // from our own templates and the network/service words, and a guard refuses any biller name.
 const CHANNEL_FILE = DIR + '/channel.json';
-const BILLER_NAME_RX = /\b(ringo|cash ?2 ?bill|vtu ?plug|m ?dollars?|mdollas|merry ?bills?|auto ?sync|autosyncng|smeplug|samji|palmpay|monnify|budpay|biller|vendor|supplier|provider)\b/i;
+const BILLER_NAME_RX = /\b(ringo|cash ?2 ?bill|vtu ?plug|m ?dollars?|mdollas|merry ?bills?|auto ?sync|autosyncng|mcd|mega ?cheap ?data|smeplug|samji|palmpay|monnify|budpay|biller|vendor|supplier|provider)\b/i;
 const NET_RX = [
   ['MTN', /\bmtn\b/i], ['GLO', /\bglo\b/i], ['AIRTEL', /\bairtel\b/i], ['9MOBILE', /\b(9 ?mobile|etisalat|t2 ?mobile|\bt2\b)\b/i],
   ['AEDC', /\baedc\b/i], ['IKEDC', /\b(ikedc|ikeja electric)\b/i], ['EKEDC', /\b(ekedc|eko electric)\b/i], ['IBEDC', /\bibedc\b/i],
