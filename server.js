@@ -38,6 +38,7 @@ import {
   makeCacheableSignalKeyStore,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   Browsers,
 } from '@whiskeysockets/baileys';
 import { Boom } from '@hapi/boom';
@@ -1030,7 +1031,19 @@ const bot = {
 async function _connectWhatsApp() {
   fs.mkdirSync(AUTH_DIR, { recursive: true });
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const { version } = await fetchLatestBaileysVersion();
+  // WA_WEB_VERSION_01DEC2026: WhatsApp rejects an outdated web client with status 405 and the bot
+  // loops "disconnected" forever (1 Dec 2026 01:17 WAT onward). fetchLatestBaileysVersion() reads the
+  // library repo, which lagged (2.3000.1043857760 vs live 2.3000.1056665813). Ask web.whatsapp.com
+  // first, fall back to the library's value, then to Baileys' bundled default.
+  let version;
+  try {
+    const w = await fetchLatestWaWebVersion();
+    if (w?.version?.length === 3) version = w.version;
+  } catch (e) { log.warn({ err: e?.message }, 'wa web version lookup failed'); }
+  if (!version) {
+    try { version = (await fetchLatestBaileysVersion()).version; } catch (e) { log.warn({ err: e?.message }, 'baileys version lookup failed'); }
+  }
+  log.info({ version: version?.join('.') }, 'WhatsApp web version');
   // BAILEYS_7_UPGRADE_09NOV2026: Baileys 7 (lid-aware addressing). printQRInTerminal was removed,
   // and the signal key store is wrapped in the cacheable store the library expects.
   const _sigLogger = pino({ level: 'silent' });
