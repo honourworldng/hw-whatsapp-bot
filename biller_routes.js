@@ -962,6 +962,23 @@ export function registerChannelRoutes(app) {
       res.json({ ok: true, jid, id: out?.key?.id || null });
     } catch (e) { res.status(500).json({ ok: false, error: String(e?.message || e).slice(0, 300) }); }
   });
+  // CHANNEL_DELETE_02DEC2026 (COO 2 Dec 2026: "Delete the previous post to make this new one").
+  // Deletes one of OUR Channel posts for everyone, the way WhatsApp's own apps do: an admin revoke
+  // (edit="8") addressed by the post's message id, with no content. Localhost only. Body: {id} = the
+  // "id" /channel/post returned. Answers with WhatsApp's ack; anything with an error is not deleted.
+  app.post('/channel/delete', async (req, res) => {
+    try {
+      const id = String((req.body || {}).id || '').trim();
+      if (!/^[0-9A-F]{16,64}$/i.test(id)) return res.status(400).json({ ok: false, error: 'id (the message id /channel/post returned) required' });
+      const sock = _ctx.getSock();
+      const jid = await _channelJid(sock);
+      if (!jid) return res.status(500).json({ ok: false, error: 'channel jid unknown' });
+      const ack = await sock.query({ tag: 'message', attrs: { to: jid, id, type: 'text', edit: '8' } }, 60000);
+      const ackError = (ack?.content || []).find?.((c) => c?.tag === 'error')?.attrs || (ack?.attrs?.error ? { error: ack.attrs.error } : null);
+      _ctx.log.info({ id, ack: ack?.attrs || null, ackError }, 'channel-delete');
+      res.json({ ok: !ackError, jid, id, ack: ack?.attrs || null, ackError });
+    } catch (e) { res.status(500).json({ ok: false, error: String(e?.message || e).slice(0, 300) }); }
+  });
   // Dry run: what a notice would produce (reply to the biller + Channel text). Sends nothing.
   app.post('/channel/dry', (req, res) => {
     const { text, route } = req.body || {};
