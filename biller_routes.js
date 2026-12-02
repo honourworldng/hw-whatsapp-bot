@@ -16,6 +16,28 @@ const KEEP_MS = 7 * 24 * 3600 * 1000;
 const COO_PHONE = '2347031095864';
 // BILLER_OUTCOME_TO_TEAM_02DEC2026: stricter than OUTCOME_RX (no '?' or 'check'), for lines aimed at our staff.
 const OUTCOME_TO_TEAM_RX = /\b(done|delivered|success\w*|reject\w*|revers\w*|refund\w*|fail\w*|resen\w*|retry|declin\w*|did\s*n[o']?t\s+(get|go|arrive)\w*|not\s+(found|received|delivered))\b/i;
+// BILLER_FUNDING_CONFIRM_02DEC2026 (COO 2 Dec 2026): our team wrote "Pls fund us" in the Mdollas chat,
+// Mdollas answered "Done", and the bot took it as an answer about the last order it had reported
+// ("TN|D|697 has gone through on our side"). A funding ask is now remembered with the wallet balance at
+// that moment; the supplier's "done" is answered by reading the wallet again: landed (with the amount)
+// or not seen yet (watched for 30 min, confirmed here when it lands).
+const FUND_ASK_RX = /\b(fund|top[\s-]?up|credit|load)\s+(us|our\s+(wallet|account|balance))\b|\bfunding\s+(request|please|pls)\b|\b(pls|please|kindly)\s+fund\b/i;
+const FUND_DONE_RX = /\b(done|funded|sent|credited|paid|loaded|topped|transferred|added|check(ed)?|confirm\w*|successful|it'?s in)\b|✅|👍/i;
+const FUND_NOT_YET_RX = /\bnot\s+(yet\s+)?(done|sent|funded|credited|paid)\b|\bnot yet\b|\byet to\b|\bwill\s+(do|send|fund)\b|\bsoon\b|\bwait\b/i;
+const FUND_ROUTES = ['mdollas', 'mcd', 'merrybills', 'ringo'];
+const _naira = (n) => '₦' + Math.round(Number(n) || 0).toLocaleString('en-NG');
+function _walletBalance(route) {
+  return new Promise((resolve) => {
+    if (!FUND_ROUTES.includes(route)) return resolve(null);
+    execFile('python3', ['/var/www/honour_world/biller_wallet.py', route], { timeout: 60000 }, (err, out) => {
+      try {
+        const last = String(out || '').trim().split('\n').filter(Boolean).pop() || '{}';
+        const b = JSON.parse(last).balance;
+        resolve(err || b === null || b === undefined || !isFinite(Number(b)) ? null : Number(b));
+      } catch (_) { resolve(null); }
+    });
+  });
+}
 const OUTCOME_RX = /\b(done|delivered|success\w*|sent|revers\w*|refund\w*|fail\w*|resen\w*|retr\w*|declin\w*|invalid|insufficient|cannot|can'?t|unable|not\s+available|error\w*|check\w*|confirm\w*)\b|\?/i;
 const BARE_ACK_RX = /^\s*(yes|yeah|yea|yep|yes sir|yes ma|ok|okay|ok sir|okay sir|noted|alright|sure|fine|cool|thanks|thank you|thank u|seen|👍|👌|🙏|✅)[\s.!🙏👍]*$/i; // BILLER_CONVERSATION_AWARE_18NOV2026
 const ORDER_ROUTES = ['ringo', 'cash2bill', 'vtuplug', 'mdollas', 'merrybills', 'autosync', 'mcd']; // MCD_ROUTE_01DEC2026 (COO 1 Dec: bot added to the MCD group)
@@ -383,6 +405,51 @@ function _historyFor(route) {
     : `they wrote: "${String(r.text || '').slice(0, 140)}" / our record then: ${Object.values(r.states || {}).join(', ')} / we replied: "${String(r.reply || '').slice(0, 160)}"`);
 }
 
+// BILLER_FUNDING_CONFIRM_02DEC2026: answer a supplier's "done" on a funding ask with what our wallet shows.
+async function _confirmFunding(m, route) {
+  const s0 = _read(SENT, { byMsg: {}, byRef: {} });
+  const fa = (s0.fundAsk || {})[route];
+  if (!fa || fa.answered) return;
+  fa.answered = true; _write(SENT, s0); // claim it: a second "done" does not answer twice
+  const who = _firstName(m);
+  const before = (fa.before === null || fa.before === undefined) ? null : Number(fa.before);
+  const MIN_RISE = 1000;
+  const landed = (b) => b !== null && before !== null && b - before >= MIN_RISE;
+  let now = await _walletBalance(route);
+  for (let i = 0; i < 6 && !landed(now); i++) { await new Promise((r) => setTimeout(r, 30000)); now = await _walletBalance(route); }
+  const send = async (text, quoted) => {
+    const sock = _ctx.getSock();
+    const r = loadRoutes()[route];
+    const jid = r.type === 'group' ? r.jid : (m.key.remoteJid);
+    const sent = await sock.sendMessage(jid, { text: _ctx.waSafe(text) }, quoted ? { quoted: m } : undefined);
+    const s2 = _read(SENT, { byMsg: {}, byRef: {} });
+    s2.acks = s2.acks || {}; if (sent?.key?.id) s2.acks[sent.key.id] = new Date().toISOString();
+    s2.lastAnswer = s2.lastAnswer || {}; s2.lastAnswer[route] = Date.now();
+    _write(SENT, s2);
+  };
+  const hi = who ? `Thanks ${who}` : 'Thanks';
+  let reply;
+  if (landed(now)) reply = `${hi}, the funding has landed. ${_naira(now - before)} has been credited to our wallet.\n\nWe are good on this.`;
+  else if (before === null && now !== null) reply = `${hi}. Our wallet now shows ${_naira(now)}. We will confirm on our side and come back to you here if anything is missing.`;
+  else reply = `${hi}. We have not seen the funding on our wallet yet. We will confirm here as soon as it lands.`;
+  await send(reply, true);
+  _logConvo({ kind: 'funding', route, who, text: String(_textOf(m) || '').slice(0, 200), before, after: now, landed: landed(now), reply });
+  try { _ctx.log.info({ route, before, after: now, landed: landed(now) }, 'route-funding-answer'); } catch (_) {}
+  // Not landed yet: keep watching for 30 min and confirm once it does.
+  if (!landed(now) && before !== null) {
+    for (let i = 0; i < 30; i++) {
+      await new Promise((r) => setTimeout(r, 60000));
+      const b = await _walletBalance(route);
+      if (landed(b)) {
+        const late = `${hi}, the funding has landed now. ${_naira(b - before)} has been credited to our wallet.\n\nWe are good on this.`;
+        await send(late, false);
+        _logConvo({ kind: 'funding', route, who, before, after: b, landed: true, reply: late });
+        return;
+      }
+    }
+  }
+}
+
 // Reply in the biller's own chat, quoting their message: thank them and state our record for the order(s).
 // Rate limit: one answer per chat per 10 minutes, never to a reply to our own answer.
 async function _answerBiller(m, route, refs, st) {
@@ -536,6 +603,18 @@ export async function handleRouteInbound(m) {
       const tt0 = _textOf(m); const ph0 = _phonesIn(tt0); const rf0 = _refsIn(tt0);
       if (ph0.length || rf0.length) { st0.teamAsk = st0.teamAsk || {}; st0.teamAsk[route] = { at: Date.now(), msgId: m.key?.id || null, phones: ph0, refs: rf0 }; }
       _write(SENT, st0);
+      // BILLER_FUNDING_CONFIRM_02DEC2026: remember a funding ask and read the wallet now, so "done" can be checked.
+      if (FUND_ROUTES.includes(route) && FUND_ASK_RX.test(String(tt0 || ''))) {
+        const askAt = Date.now();
+        st0.fundAsk = st0.fundAsk || {}; st0.fundAsk[route] = { at: askAt, msgId: m.key?.id || null, before: null, answered: false };
+        _write(SENT, st0);
+        _walletBalance(route).then((b) => {
+          const s9 = _read(SENT, { byMsg: {}, byRef: {} });
+          const fa = (s9.fundAsk || {})[route];
+          if (fa && fa.at === askAt && fa.before === null) { fa.before = b; _write(SENT, s9); }
+          try { _ctx.log.info({ route, before: b }, 'route-fund-ask'); } catch (_) {}
+        }).catch(() => {});
+      }
     } catch (_) {}
     try { _ctx.log.info({ route, participant: m.key?.participant || null, text: String(_textOf(m)).slice(0, 60) }, 'route-team-message-ignored'); } catch (_) {}
     try { const tt = _textOf(m); if (tt) _logConvo({ kind: 'team', route, text: String(tt).slice(0, 300) }); } catch (_) {}
@@ -575,6 +654,13 @@ export async function handleRouteInbound(m) {
         : (((s.lastTeam || {})[route] || 0) > lastOurs && Date.now() - ((s.lastTeam || {})[route] || 0) < 60 * 60 * 1000) ? 'answers-our-team'
         : (Date.now() - convoAt < 15 * 60 * 1000) ? 'mid-conversation'
         : (BARE_ACK_RX.test(String(text || '')) && !_hasMedia(m)) ? 'bare-acknowledgement' : null;
+      // BILLER_FUNDING_CONFIRM_02DEC2026: they are answering our team's funding ask ("Done", "Sent", "Funded").
+      const fa = (s.fundAsk || {})[route];
+      if (fa && !fa.answered && Date.now() - fa.at < 3 * 3600 * 1000 && (q ? q === fa.msgId : true)
+          && FUND_DONE_RX.test(String(text || '')) && !FUND_NOT_YET_RX.test(String(text || '')) && !FAILED_RX.test(String(text || ''))) {
+        _confirmFunding(m, route).catch(() => {});
+        return true;
+      }
       if (why && why !== 'bare-acknowledgement') {
         try { const st1 = _read(SENT, { byMsg: {}, byRef: {} }); st1.lastConvo = st1.lastConvo || {}; st1.lastConvo[route] = Date.now(); _write(SENT, st1); } catch (_) {}
       }
