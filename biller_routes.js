@@ -14,6 +14,8 @@ const ROUTES = DIR + '/routes.json';
 const SENT = DIR + '/routes-sent.json';
 const KEEP_MS = 7 * 24 * 3600 * 1000;
 const COO_PHONE = '2347031095864';
+// BILLER_OUTCOME_TO_TEAM_02DEC2026: stricter than OUTCOME_RX (no '?' or 'check'), for lines aimed at our staff.
+const OUTCOME_TO_TEAM_RX = /\b(done|delivered|success\w*|reject\w*|revers\w*|refund\w*|fail\w*|resen\w*|retry|declin\w*|did\s*n[o']?t\s+(get|go|arrive)\w*|not\s+(found|received|delivered))\b/i;
 const OUTCOME_RX = /\b(done|delivered|success\w*|sent|revers\w*|refund\w*|fail\w*|resen\w*|retr\w*|declin\w*|invalid|insufficient|cannot|can'?t|unable|not\s+available|error\w*|check\w*|confirm\w*)\b|\?/i;
 const BARE_ACK_RX = /^\s*(yes|yeah|yea|yep|yes sir|yes ma|ok|okay|ok sir|okay sir|noted|alright|sure|fine|cool|thanks|thank you|thank u|seen|👍|👌|🙏|✅)[\s.!🙏👍]*$/i; // BILLER_CONVERSATION_AWARE_18NOV2026
 const ORDER_ROUTES = ['ringo', 'cash2bill', 'vtuplug', 'mdollas', 'merrybills', 'autosync', 'mcd']; // MCD_ROUTE_01DEC2026 (COO 1 Dec: bot added to the MCD group)
@@ -548,6 +550,27 @@ export async function handleRouteInbound(m) {
       if (why && why !== 'bare-acknowledgement' && ask && RESENT_RX.test(String(text || '')) && Date.now() - ask.at < 6 * 3600 * 1000 && (!q || q === ask.msgId || why !== 'quotes-another-message')) {
         _askWhyResent(m, route, ask).catch(() => {});
         return true;
+      }
+      // BILLER_OUTCOME_TO_TEAM_02DEC2026 (COO 2 Dec: "the bot ought to reply the response of Samji on MCD group").
+      // A biller answering our STAFF was left alone (BILLER_CONVERSATION_AWARE_18NOV2026). Samji then wrote
+      // "Did not get here", "Yes, it was rejected", "Retry" about TN|D|445, an order the bot itself had
+      // reported, and nobody acknowledged it. When the line reports an OUTCOME on one of our recent reports,
+      // answer it with our record (same _answerBiller: 10-min rate limit, facts from our DB only).
+      // Small talk, greetings and questions to our staff stay theirs.
+      if (why === 'answers-our-team' && ORDER_ROUTES.includes(route) && text && OUTCOME_TO_TEAM_RX.test(String(text))) {
+        const ask2 = (s.teamAsk || {})[route];
+        let r2 = (ask2 && Date.now() - ask2.at < 6 * 3600 * 1000 && (ask2.refs || []).length) ? ask2.refs : [];
+        r2 = r2.filter((r) => s.byRef[r] && s.byRef[r].route === route);
+        if (!r2.length) {
+          r2 = Object.entries(s.byRef || {}).filter(([, v]) => v.route === route && Date.now() - Date.parse(v.at) < 6 * 3600 * 1000)
+            .sort((x, y) => Date.parse(y[1].at) - Date.parse(x[1].at)).slice(0, 1).map(([r]) => r);
+        }
+        if (r2.length) {
+          try { _ctx.log.info({ route, refs: r2.length, text: String(text).slice(0, 60) }, 'route-outcome-to-team-answered'); } catch (_) {}
+          const st2 = await _orderStates(r2);
+          _answerBiller(m, route, r2, st2).catch(() => {});
+          return true;
+        }
       }
       if (why) { try { _ctx.log.info({ route, why, text: String(text || '').slice(0, 60) }, 'route-reply-not-for-us'); } catch (_) {} return true; }
     }
