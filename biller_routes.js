@@ -166,6 +166,21 @@ function _orderStates(refs) {
   });
 }
 
+// BILLER_FIXED_TRIGGER_02DEC2026 (COO 2 Dec 2026): "The bot ought to reply to Mdollas when he said
+// fixed and retry/redeliver the pending transactions on the Admin by ensuring no double delivery."
+// Writes a biller_fixed_signals row (retry repo biller_fixed_signal.py) and waits for the primary's
+// scripts/biller_fixed_trigger.mjs, which verifies that provider's pending orders AT THE SUPPLIER and
+// resends ONCE only the ones the supplier confirms failed (shared once-ever state with the 15-min
+// pending-redeliver watcher, same lock). Resolves {status, results:[{ref, action, after, why}]}.
+function _fixedTrigger(route, text, refs) {
+  return new Promise((resolve) => {
+    if (!refs.length) return resolve({ status: 'skipped', results: [] });
+    execFile('python3', ['/var/www/honour_world/biller_fixed_signal.py', route, String(text || '').slice(0, 300), ...refs], { timeout: 240000 }, (err, out) => {
+      try { resolve(err ? { status: 'error', results: [] } : JSON.parse(String(out || '{}'))); } catch (_) { resolve({ status: 'error', results: [] }); }
+    });
+  });
+}
+
 // RESENT_FOLLOWUP_27NOV2026 (COO 27 Nov 2026): the COO told a supplier "08149532907 - 2GB not
 // received today" with their own reply ("Transaction in progress..."); their staff answered that
 // they had resent it, and the bot said nothing. When a supplier says it resent or re-pushed an order
@@ -378,9 +393,17 @@ async function _answerBiller(m, route, refs, st) {
     s0.lastAnswer = s0.lastAnswer || {}; s0.lastAnswer[route] = Date.now(); _write(SENT, s0);
     const theirText = _textOf(m);
     const saysDone = _saysDone(route, theirText);
+    // BILLER_FIXED_TRIGGER_02DEC2026: they say it is done/fixed but we still show pending -> ask the
+    // primary to verify at the supplier now and resend (once) whatever the supplier says failed.
+    let trig = null;
+    if (saysDone && refs.some((r) => (st[r] || {}).state === 'pending')) {
+      trig = await _fixedTrigger(route, theirText, refs);
+      _ctx.log.info({ route, refs: refs.length, status: trig.status, results: (trig.results || []).map((x) => [x.ref, x.action, x.after]) }, 'route-fixed-trigger');
+      st = await _orderStates(refs);
+    }
     // BILLER_LEARNING_20NOV2026: they say it is done but we still show pending -> recheck for up to 5 min.
     if (saysDone && refs.some((r) => (st[r] || {}).state === 'pending')) {
-      for (let i = 0; i < 10; i++) {
+      for (let i = 0; i < (trig && trig.status === 'done' ? 4 : 10); i++) {
         await new Promise((r) => setTimeout(r, 30000));
         st = await _orderStates(refs);
         if (!refs.some((r) => (st[r] || {}).state === 'pending')) break;
@@ -391,12 +414,26 @@ async function _answerBiller(m, route, refs, st) {
     const short = (r) => String(r).split('|').slice(0, 3).join('|') === r ? r : r;
     let reply = '';
     if (saysDone && refs.length) {
-      const pend = refs.filter((r) => (st[r] || {}).state === 'pending');
-      const ok = refs.filter((r) => ['delivered', 'refunded'].includes((st[r] || {}).state));
-      if (!pend.length && ok.length === refs.length) {
-        reply = (who ? `Thanks ${who}, confirmed.` : 'Thanks, confirmed.') + '\n\n' + refs.map((r) => `${short(r)} has gone through on our side.`).join('\n') + '\n\nWe are good on this.';
+      // BILLER_FIXED_TRIGGER_02DEC2026: also report the other pending orders of theirs the trigger resent.
+      const res = (trig && trig.results) || [];
+      const resent = new Set(res.filter((x) => x.action === 'resent').map((x) => x.ref));
+      const extra = res.filter((x) => x.action === 'resent' && !refs.includes(x.ref));
+      for (const x of extra) st[x.ref] = { state: x.after || 'pending' };
+      const all = [...refs, ...extra.map((x) => x.ref)];
+      const line = (r) => {
+        const s = (st[r] || {}).state;
+        if (s === 'delivered') return resent.has(r) ? `${short(r)} has gone through after we resent it.` : `${short(r)} has gone through on our side.`;
+        if (s === 'refunded') return `${short(r)} is closed on our side.`;
+        return resent.has(r) ? `${short(r)} was resent and is still processing on our side.` : `${short(r)} still shows pending on our side.`;
+      };
+      const pend = all.filter((r) => (st[r] || {}).state === 'pending');
+      const ok = all.filter((r) => ['delivered', 'refunded'].includes((st[r] || {}).state));
+      if (!pend.length && ok.length === all.length) {
+        reply = (who ? `Thanks ${who}, confirmed.` : 'Thanks, confirmed.') + '\n\n' + all.map(line).join('\n\n') + '\n\nWe are good on this.';
       } else if (pend.length) {
-        reply = (who ? `Thanks ${who}.` : 'Thanks.') + '\n\n' + pend.map((r) => `${short(r)} still shows pending on our side.`).join('\n') + '\n\nPlease share the network reference so we can close it.';
+        reply = (who ? `Thanks ${who}.` : 'Thanks.') + '\n\n' + all.map(line).join('\n\n') + '\n\n' + (pend.some((r) => !resent.has(r))
+          ? 'Please push it through, or reverse it if it cannot go through.'
+          : 'We will confirm here once it lands.');
       }
     }
     const facts = refs.length ? refs.map((r) => r + ': ' + (STATE_WORDS[(st[r] || {}).state] || 'being checked')) : ['No specific order named. Recent orders we reported to them are being checked.'];
