@@ -973,10 +973,17 @@ export function registerChannelRoutes(app) {
       const sock = _ctx.getSock();
       const jid = await _channelJid(sock);
       if (!jid) return res.status(500).json({ ok: false, error: 'channel jid unknown' });
-      const ack = await sock.query({ tag: 'message', attrs: { to: jid, id, type: 'text', edit: '8' } }, 60000);
+      // CHANNEL_DELETE_OPTS_02DEC2026: edit '8' (admin revoke) answered 479 for our own post, so the
+      // sender-revoke form (edit '7'), the original message type and the server id are selectable.
+      const b = req.body || {};
+      const edit = ['7', '8'].includes(String(b.edit)) ? String(b.edit) : '8';
+      const type = ['text', 'media'].includes(String(b.type)) ? String(b.type) : 'text';
+      const attrs = { to: jid, id, type, edit };
+      if (/^\d+$/.test(String(b.serverId || ''))) attrs.server_id = String(b.serverId);
+      const ack = await sock.query({ tag: 'message', attrs }, 60000);
       const ackError = (ack?.content || []).find?.((c) => c?.tag === 'error')?.attrs || (ack?.attrs?.error ? { error: ack.attrs.error } : null);
-      _ctx.log.info({ id, ack: ack?.attrs || null, ackError }, 'channel-delete');
-      res.json({ ok: !ackError, jid, id, ack: ack?.attrs || null, ackError });
+      _ctx.log.info({ id, attrs, ack: ack?.attrs || null, ackError }, 'channel-delete');
+      res.json({ ok: !ackError, jid, id, sent: attrs, ack: ack?.attrs || null, ackError });
     } catch (e) { res.status(500).json({ ok: false, error: String(e?.message || e).slice(0, 300) }); }
   });
   // Dry run: what a notice would produce (reply to the biller + Channel text). Sends nothing.
