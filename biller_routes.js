@@ -16,6 +16,10 @@ const KEEP_MS = 7 * 24 * 3600 * 1000;
 const COO_PHONE = '2347031095864';
 // BILLER_OUTCOME_TO_TEAM_02DEC2026: stricter than OUTCOME_RX (no '?' or 'check'), for lines aimed at our staff.
 const OUTCOME_TO_TEAM_RX = /\b(done|delivered|success\w*|reject\w*|revers\w*|refund\w*|fail\w*|resen\w*|retry|declin\w*|did\s*n[o']?t\s+(get|go|arrive)\w*|not\s+(found|received|delivered))\b/i;
+// BILLER_CAUSE_TO_TEAM_03DEC2026 (COO 3 Dec: "Its from mtn - the bot ought to reply to the message of Mdollas").
+// Our team asked "Pls check 500mb" (TN|D|223, MTN 500MB, failed at their side) and Mdollas answered "Its from mtn".
+// A biller naming the CAUSE of a failure (the network, an MTN/Glo/Airtel/9mobile issue) is also an outcome on our order.
+const CAUSE_TO_TEAM_RX = /\b(from|by|on)\s+(the\s+)?(mtn|glo|airtel|9\s?mobile|t2|network|telco)\b|\b(mtn|glo|airtel|9\s?mobile|network|telco)\s+(issue|problem|glitch|wahala|side|fault|error|is\s+down|down|delay\w*)\b/i;
 // BILLER_FUNDING_CONFIRM_02DEC2026 (COO 2 Dec 2026): our team wrote "Pls fund us" in the Mdollas chat,
 // Mdollas answered "Done", and the bot took it as an answer about the last order it had reported
 // ("TN|D|697 has gone through on our side"). A funding ask is now remembered with the wallet balance at
@@ -680,7 +684,7 @@ export async function handleRouteInbound(m) {
       // reported, and nobody acknowledged it. When the line reports an OUTCOME on one of our recent reports,
       // answer it with our record (same _answerBiller: 10-min rate limit, facts from our DB only).
       // Small talk, greetings and questions to our staff stay theirs.
-      if (why === 'answers-our-team' && ORDER_ROUTES.includes(route) && text && OUTCOME_TO_TEAM_RX.test(String(text))) {
+      if (why === 'answers-our-team' && ORDER_ROUTES.includes(route) && text && (OUTCOME_TO_TEAM_RX.test(String(text)) || CAUSE_TO_TEAM_RX.test(String(text)))) {
         const ask2 = (s.teamAsk || {})[route];
         let r2 = (ask2 && Date.now() - ask2.at < 6 * 3600 * 1000 && (ask2.refs || []).length) ? ask2.refs : [];
         r2 = r2.filter((r) => s.byRef[r] && s.byRef[r].route === route);
