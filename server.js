@@ -2854,17 +2854,32 @@ const _isBriefChat = (chatId) => typeof chatId === 'string' && chatId.startsWith
 const _briefPush = (chatId, text) => {
   const phone = chatId.slice(6);
   const box = _briefOutbox.get(phone) || [];
-  box.push({ seq: ++_briefSeq, at: new Date().toISOString(), text: String(text || '') });
+  box.push({ seq: ++_briefSeq, id: 'brief-' + (_briefSeq), at: new Date().toISOString(), text: String(text || '') });
   while (box.length > 60) box.shift();
   _briefOutbox.set(phone, box);
   return { message_id: 'brief-' + _briefSeq };
 };
+// BRIEF_WORKING_BUBBLE_05DEC2026 (COO): handlers send "Working on it..." and delete it once they answer.
+// In the brief chat that delete was a no-op, so the bubble stayed under Halo's answer. Drop it (or apply
+// the edit) in the outbox too.
+const _briefFind = (chatId, id) => { const box = _briefOutbox.get(chatId.slice(6)) || []; return { box, i: box.findIndex((x) => x.id === String(id)) }; };
 {
   const _origSend = bot.sendMessage.bind(bot);
   const _origPhoto = bot.sendPhoto.bind(bot);
   bot.sendMessage = async (chatId, text, opts = {}) => (_isBriefChat(chatId) ? _briefPush(chatId, text) : _origSend(chatId, text, opts));
   bot.sendPhoto = async (chatId, image, opts = {}) => (_isBriefChat(chatId) ? _briefPush(chatId, opts?.caption ? opts.caption : '[picture]') : _origPhoto(chatId, image, opts));
   bot.sendChatAction = async () => {};
+  // WhatsApp (Baileys) here has no deleteMessage/editMessageText; callers already wrap them in try/catch.
+  const _origDelete = typeof bot.deleteMessage === 'function' ? bot.deleteMessage.bind(bot) : async () => { throw new Error('deleteMessage not supported'); };
+  const _origEdit = typeof bot.editMessageText === 'function' ? bot.editMessageText.bind(bot) : async () => { throw new Error('editMessageText not supported'); };
+  bot.deleteMessage = async (chatId, messageId, ...rest) => {
+    if (!_isBriefChat(chatId)) return _origDelete(chatId, messageId, ...rest);
+    const { box, i } = _briefFind(chatId, messageId); if (i >= 0) box.splice(i, 1); return true;
+  };
+  bot.editMessageText = async (text, opts = {}, ...rest) => {
+    if (!_isBriefChat(opts?.chat_id)) return _origEdit(text, opts, ...rest);
+    const { box, i } = _briefFind(opts.chat_id, opts.message_id); if (i >= 0) box[i].text = String(text || ''); return true;
+  };
 }
 const _briefUser = (phone) => {
   const p = String(phone || '').replace(/\D/g, '');
