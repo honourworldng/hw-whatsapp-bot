@@ -671,7 +671,7 @@ export async function handleRouteInbound(m) {
       // STOCK_OUT_NOTICE_27NOV2026: a stock-out is answered even inside a conversation (only this kind;
       // other notice words mid-conversation stay ignored, see BILLER_NOTICE_NEGATION_21NOV2026).
       const nkS = (why && why !== 'bare-acknowledgement' && ORDER_ROUTES.includes(route)) ? _classifyNotice(text) : null;
-      if (nkS && nkS.kind === 'stock') { await _handleNotice(m, route, text, nkS); return true; }
+      if (nkS && (nkS.kind === 'stock' || nkS.kind === 'restored')) { await _handleNotice(m, route, text, nkS); return true; }
       // RESENT_FOLLOWUP_27NOV2026: they are answering an order our team raised and say they resent it.
       const ask = (s.teamAsk || {})[route];
       if (why && why !== 'bare-acknowledgement' && ask && RESENT_RX.test(String(text || '')) && Date.now() - ask.at < 6 * 3600 * 1000 && (!q || q === ask.msgId || why !== 'quotes-another-message')) {
@@ -764,6 +764,13 @@ const SVC_RX = [
   ['data', /\bdata\b/i], ['electricity', /\b(electricity|token|meter|prepaid|postpaid)\b/i], ['cable', /\b(subscription|cable|decoder|iuc)\b/i],
 ];
 const RESTORED_RX = /\b(restored|resolved|back (up|on|now|online|to normal)|is back|are back|now back|working (now|fine|again)|now working|up now|is up|fixed|normali[sz]ed|stable now|live again|now active|resumed|has been rectified)\b/i;
+// BILLER_RESTORED_RESEND_05DEC2026 (COO 5 Dec 2026): Mdollas wrote "1gb weekly  is going" and "Working 500mb"
+// and the bot said nothing. Suppliers say a plan is back as "<plan> is going", "going now", "working",
+// "delivering". These count as restored only when nothing negates them ("not going", "no longer working").
+const GOING_RX = /\b((is|are|now|has started|have started|started)\s+)?(going(?!\s+on\b)( now| through| fine| well)?|working(?!\s+on\b)|delivering|dispensing|available now|now available|back in stock|restocked)\b/i;
+const NOT_GOING_RX = /\b(not|isn'?t|aren'?t|no longer|stopped|never|hardly|still not)\s+(\w+\s+)?(going|working|delivering|dispensing|available|back|restored|resolved|fixed)\b/i;
+const SIZE_RX = /(\d+(?:\.\d+)?)\s*(gb|mb|g)\b/i;
+const VALIDITY_RX = [['1 DAY', /\b(daily|1 ?day|24 ?h(rs?|ours?)?)\b/i], ['2 DAYS', /\b2 ?days?\b/i], ['7 DAYS', /\b(weekly|7 ?days?|1 ?week)\b/i], ['30 DAYS', /\b(monthly|30 ?days?|1 ?month)\b/i]];
 const DOWN_RX = /\b(down|not working|isn'?t working|unavailable|not available|outage|failing|glitch\w*|suspend\w*|paused|stopped|unstable|not going( through)?|not delivering|technical (issue|difficult\w*)|disrupt\w*|off ?line|shut ?down)\b/i;
 const DELAY_RX = /\b(delay\w*|slow|lag\w*|queue\w*|taking time|backlog)\b/i;
 const PRICE_RX = /\b(price|pricing|rates?|new plans?|plan codes?|discontinu\w*|increase\w*|reduc\w*|review\w*|tariff)\b/i;
@@ -789,15 +796,21 @@ export function _classifyNotice(text) {
     return { kind: 'stock', network, service, size: sz ? sz[1] + (/^m/i.test(sz[2]) ? 'MB' : 'GB') : '' };
   }
   let kind = '';
-  if (RESTORED_RX.test(t) && !/\bnot (yet )?(back|restored|resolved|fixed)\b/i.test(t)) kind = 'restored';
+  const sz0 = t.match(SIZE_RX);
+  const size = sz0 ? sz0[1] + (/^m/i.test(sz0[2]) ? 'MB' : 'GB') : '';
+  const validity = _detect(t, VALIDITY_RX);
+  if ((RESTORED_RX.test(t) || GOING_RX.test(t)) && !/\bnot (yet )?(back|restored|resolved|fixed)\b/i.test(t) && !NOT_GOING_RX.test(t) && !/\?\s*$/.test(t)) kind = 'restored';
   else if (DOWN_RX.test(t) && !/\b(was|were) down\b/i.test(t)) kind = 'down';
   else if (DELAY_RX.test(t)) kind = 'delay';
   else if (PRICE_RX.test(t) && (network || service)) kind = 'price';
   else if (BROADCAST_RX.test(t) || t.length >= 140) kind = 'info';
   if (!kind) return null;
   // A short line that names no network, no service and reads like no announcement is chat, not a notice.
-  if (t.length < 40 && !network && !service && !BROADCAST_RX.test(t)) return null;
-  return { kind, network, service };
+  // A plan size ("1gb weekly is going") names what they mean, so it counts (BILLER_RESTORED_RESEND_05DEC2026).
+  if (t.length < 40 && !network && !service && !size && !BROADCAST_RX.test(t)) return null;
+  // "working"/"going" alone is too loose: without a size, network or service it is chat.
+  if (kind === 'restored' && !RESTORED_RX.test(t) && !size && !network && !service) return null;
+  return { kind, network, service, size, validity };
 }
 function _svcLabel(network, service) {
   const cap = (s) => s.replace(/\b\w/g, (c) => c.toUpperCase());
@@ -814,7 +827,12 @@ function _noticeReply(route, nk, m) {
   const known = !!(nk.network || nk.service);
   switch (nk.kind) {
     case 'down': return [upd, '', 'Noted that ' + (known ? what : 'the service') + ' is down at the moment.', '', 'Please let us know here as soon as it is back.'].join('\n');
-    case 'restored': return [upd, '', 'Noted that ' + (known ? what : 'the service') + ' is back.'].join('\n');
+    case 'restored': {
+      const plan = _planLabel(nk);
+      const head = 'Noted that ' + (plan ? 'the ' + plan : (known ? what : 'the service')) + ' is back.';
+      if (!RESEND_PROVIDER[route]) return [upd, '', head].join('\n');
+      return [upd, '', head, '', 'We are resending our pending ' + (plan ? plan + ' ' : '') + 'orders with you now and will confirm here.'].join('\n');
+    }
     case 'delay': return [upd, '', 'Noted about the delay' + (known ? ' on ' + what : '') + '. Please let us know here once it is back to normal.'].join('\n');
     case 'price': return [upd, '', 'Noted. We will review the change on our side.'].join('\n');
     case 'stock': {
@@ -880,6 +898,62 @@ function _feed(kind, internal, network, service, customer) {
   args.push('--dedupe', kind + '|' + (network || '') + '|' + (service || '') + '|' + String(internal).slice(0, 40));
   execFile('python3', args, { timeout: 20000 }, () => {});
 }
+// BILLER_RESTORED_RESEND_05DEC2026 (COO 5 Dec 2026): "Our bot ought to reply to him immediately and start
+// resending the pending transactions since yesterday with guardrail to ensure there is no double delivery."
+// When a supplier says a plan/service is back, the bot writes a "restored" signal (retry repo
+// biller_restored_signal.py) and the primary's scripts/biller_fixed_trigger.mjs resends that supplier's
+// pending orders of the last 36 h, filtered to the size/validity they named, ONLY where every earlier
+// attempt is confirmed Failed/Refunded at the supplier, one Admin retry each (retry lock + re-verify),
+// stopping after 3 resends in a row that do not go through. The bot then reports the outcome in the chat.
+// Kill switch: HW_RESTORED_RESEND=0. AutoSync, Cash2bill and Merrybills are never resent this way.
+const RESEND_PROVIDER = process.env.HW_RESTORED_RESEND === '0' ? {} : { mdollas: 'mdollas', mcd: 'mcd', vtuplug: 'vtuplug', ringo: 'ringo' };
+function _planLabel(nk) {
+  if (!nk || !nk.size) return '';
+  const v = { '1 DAY': 'daily', '2 DAYS': '2-day', '7 DAYS': 'weekly', '30 DAYS': 'monthly' }[nk.validity] || '';
+  return nk.size + (v ? ' ' + v : '');
+}
+function _restoredSignal(args) {
+  return new Promise((resolve) => {
+    execFile('python3', ['/var/www/honour_world/biller_restored_signal.py', ...args], { timeout: 30000 }, (err, out) => {
+      try { resolve(err ? { error: String(err.message || err).slice(0, 120) } : JSON.parse(String(out || '{}'))); } catch (_) { resolve({ error: 'bad output' }); }
+    });
+  });
+}
+async function _restoredResend(m, route, text, nk) {
+  const provider = RESEND_PROVIDER[route];
+  if (!provider) return;
+  const c = await _restoredSignal(['create', route, provider, nk.size || '-', nk.validity || '-', String(text || '').slice(0, 300)]);
+  _ctx.log.info({ route, provider, size: nk.size, validity: nk.validity, res: c }, 'route-restored-signal');
+  if (!c || !c.signal || c.joined) return; // a live run for this supplier will answer
+  let st = null;
+  for (let i = 0; i < 40; i++) { // up to 20 minutes
+    await new Promise((r) => setTimeout(r, 30000));
+    st = await _restoredSignal(['status', c.signal]);
+    if (st && (st.status === 'done' || st.status === 'error')) break;
+  }
+  _ctx.log.info({ route, signal: c.signal, status: st && st.status, results: ((st && st.results) || []).map((x) => [x.ref, x.action, x.after]) }, 'route-restored-result');
+  const res = ((st && st.results) || []).filter((x) => x.action === 'resent');
+  const plan = _planLabel(nk);
+  let reply;
+  if (!st || st.status !== 'done') reply = 'We are still working through our pending ' + (plan ? plan + ' ' : '') + 'orders and will confirm here.';
+  else if (!res.length) reply = 'We checked our pending ' + (plan ? plan + ' ' : '') + 'orders with you. None needed to be resent.';
+  else {
+    const ok = res.filter((x) => x.after === 'delivered').map((x) => x.ref);
+    const pend = res.filter((x) => x.after !== 'delivered').map((x) => x.ref);
+    const lines = [(ok.length === res.length ? 'All ' : '') + 'We resent ' + res.length + ' pending ' + (plan ? plan + ' ' : '') + (res.length === 1 ? 'order' : 'orders') + '. ' + ok.length + ' went through.'];
+    if (pend.length) lines.push('', 'Still not through on our side:', '', ...pend.slice(0, 15), '', 'Please push them through, or reverse them if they cannot go through.');
+    reply = lines.join('\n').replace(/^All We resent/, 'We resent all');
+  }
+  try {
+    const sock = _ctx.getSock();
+    const r = loadRoutes()[route];
+    const jid = r.type === 'group' ? r.jid : m.key.remoteJid;
+    const sent = await sock.sendMessage(jid, { text: _ctx.waSafe(reply) }, { quoted: m });
+    const s2 = _read(SENT, { byMsg: {}, byRef: {} });
+    s2.acks = s2.acks || {}; if (sent?.key?.id) s2.acks[sent.key.id] = new Date().toISOString(); _write(SENT, s2);
+  } catch (e) { _ctx.log.error({ err: e?.message, route }, 'restored result reply failed'); }
+}
+
 async function _handleNotice(m, route, text, nk) {
   try {
     const what = _svcLabel(nk.network, nk.service);
@@ -916,6 +990,7 @@ async function _handleNotice(m, route, text, nk) {
       _write(SENT, s2);
       _ctx.log.info({ route, kind: nk.kind }, 'route-notice-answered');
     } catch (e) { _ctx.log.error({ err: e?.message, route }, 'route notice answer failed'); }
+    if (nk.kind === 'restored' && RESEND_PROVIDER[route]) _restoredResend(m, route, text, nk).catch((e) => _ctx.log.error({ err: e?.message, route }, 'restored resend failed'));
   }
   // Downtime / restoration of a known network: Halo status + Channel (only when the state changes).
   if ((nk.kind === 'down' || nk.kind === 'restored') && nk.network) {
