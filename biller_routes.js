@@ -934,31 +934,73 @@ function _restoredSignal(args) {
     });
   });
 }
-async function _restoredResend(m, route, text, nk) {
-  const provider = RESEND_PROVIDER[route];
-  if (!provider) return;
+async function _restoredRun(route, provider, text, nk) {
   const c = await _restoredSignal(['create', route, provider, nk.size || '-', nk.validity || '-', String(text || '').slice(0, 300)]);
   _ctx.log.info({ route, provider, size: nk.size, validity: nk.validity, res: c }, 'route-restored-signal');
-  if (!c || !c.signal || c.joined) return; // a live run for this supplier will answer
+  if (!c || !c.signal || c.joined) return null; // a live run for this supplier will answer
   let st = null;
   for (let i = 0; i < 40; i++) { // up to 20 minutes
     await new Promise((r) => setTimeout(r, 30000));
     st = await _restoredSignal(['status', c.signal]);
     if (st && (st.status === 'done' || st.status === 'error')) break;
   }
-  _ctx.log.info({ route, signal: c.signal, status: st && st.status, results: ((st && st.results) || []).map((x) => [x.ref, x.action, x.after]) }, 'route-restored-result');
-  const res = ((st && st.results) || []).filter((x) => x.action === 'resent');
-  const plan = _planLabel(nk);
-  let reply;
-  if (!st || st.status !== 'done') reply = 'We are still working through our pending ' + (plan ? plan + ' ' : '') + 'orders and will confirm here.';
-  else if (!res.length) reply = 'We checked our pending ' + (plan ? plan + ' ' : '') + 'orders with you. None needed to be resent.';
-  else {
-    const ok = res.filter((x) => x.after === 'delivered').map((x) => x.ref);
-    const pend = res.filter((x) => x.after !== 'delivered').map((x) => x.ref);
-    const lines = [(ok.length === res.length ? 'All ' : '') + 'We resent ' + res.length + ' pending ' + (plan ? plan + ' ' : '') + (res.length === 1 ? 'order' : 'orders') + '. ' + ok.length + ' went through.'];
-    if (pend.length) lines.push('', 'Still not through on our side:', '', ...pend.slice(0, 15), '', 'Please push them through, or reverse them if they cannot go through.');
-    reply = lines.join('\n').replace(/^All We resent/, 'We resent all');
+  _ctx.log.info({ route, signal: c.signal, status: st && st.status, results: ((st && st.results) || []).map((x) => [x.ref, x.action, x.after, x.why]) }, 'route-restored-result');
+  return st || { status: 'timeout', results: [] };
+}
+// BILLER_PENDING_TRUTH_08DEC2026 (COO 8 Dec 2026): after Mdollas said "Fixed", the resend run skipped
+// TN|D|147 because another retry of it was running at that moment, and the bot told Mdollas "We checked
+// our pending orders with you. None needed to be resent" while the order was still pending on the Admin.
+// Now: an order skipped for a passing reason (a retry running, an attempt in the last 2 minutes) gets a
+// second run 3 minutes later, and the answer is built from what is still pending AFTER the run, never from
+// "how many were resent". Every order still pending is named with the supplier's latest answer on it.
+const TRANSIENT_WHY = /retry is in progress|attempt was made in the last 2 minutes/i;
+async function _restoredResend(m, route, text, nk) {
+  const provider = RESEND_PROVIDER[route];
+  if (!provider) return;
+  let st = await _restoredRun(route, provider, text, nk);
+  if (st === null) return;
+  const byRef = {};
+  for (const x of (st.results || [])) byRef[x.ref] = x;
+  if (st.status === 'done' && (st.results || []).some((x) => x.after === 'pending' && x.action !== 'resent' && TRANSIENT_WHY.test(String(x.why || '')))) {
+    await new Promise((r) => setTimeout(r, 3 * 60 * 1000));
+    const st2 = await _restoredRun(route, provider, text, nk);
+    if (st2 && st2.results) {
+      for (const x of st2.results) byRef[x.ref] = (byRef[x.ref] && byRef[x.ref].action === 'resent' && x.action !== 'resent') ? { ...byRef[x.ref], after: x.after } : x;
+      st = { status: st2.status, results: Object.values(byRef) };
+    }
   }
+  const all = Object.values(byRef);
+  const refs = all.map((x) => x.ref);
+  const now = refs.length ? await _orderStates(refs) : {};
+  const stateOf = (x) => ((now[x.ref] || {}).state) || x.after || 'pending';
+  const plan = _planLabel(nk);
+  const short = (r) => String(r).split('|').slice(0, 3).join('|');
+  const ok = all.filter((x) => x.action === 'resent' && stateOf(x) === 'delivered');
+  const pend = all.filter((x) => stateOf(x) === 'pending');
+  let reply;
+  if (st.status !== 'done' && !pend.length && !ok.length) {
+    reply = 'We are still working through our pending ' + (plan ? plan + ' ' : '') + 'orders and will confirm here.';
+  } else if (!all.length) {
+    reply = 'We checked: we have no pending ' + (plan ? plan + ' ' : '') + 'orders with you right now.';
+  } else if (!pend.length) {
+    reply = ok.length
+      ? 'We resent ' + ok.length + ' pending ' + (plan ? plan + ' ' : '') + (ok.length === 1 ? 'order' : 'orders') + ' and ' + (ok.length === 1 ? 'it has' : 'all have') + ' gone through. Thank you.'
+      : 'We checked our pending ' + (plan ? plan + ' ' : '') + 'orders with you. All are settled on our side.';
+  } else {
+    const lines = [];
+    if (ok.length) lines.push(ok.length + ' went through after we resent ' + (ok.length === 1 ? 'it' : 'them') + '. Thank you.', '');
+    lines.push('Not through yet on our side:');
+    for (const x of pend.slice(0, 15)) {
+      const said = ((now[x.ref] || {}).said || '').slice(0, 140);
+      const how = x.action === 'resent' ? 'We resent it just now and it failed again.'
+        : /did not confirm it failed/i.test(String(x.why || '')) ? 'Your system does not show it as failed yet.'
+        : 'Still pending.';
+      lines.push('', x.ref, how + (said ? ' Your system said: ' + said : ''));
+    }
+    lines.push('', 'Please push ' + (pend.length === 1 ? 'it' : 'them') + ' through, or reverse ' + (pend.length === 1 ? 'it' : 'them') + ' if ' + (pend.length === 1 ? 'it cannot' : 'they cannot') + ' go through.');
+    reply = lines.join('\n');
+  }
+  _ctx.log.info({ route, ok: ok.map((x) => short(x.ref)), pend: pend.map((x) => [short(x.ref), x.action, x.why || '']) }, 'route-restored-reply');
   try {
     const sock = _ctx.getSock();
     const r = loadRoutes()[route];
