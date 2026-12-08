@@ -606,6 +606,9 @@ export async function handleRouteInbound(m) {
       // RESENT_FOLLOWUP_27NOV2026: remember the order(s) our team raised here (phone numbers or refs).
       const tt0 = _textOf(m); const ph0 = _phonesIn(tt0); const rf0 = _refsIn(tt0);
       if (ph0.length || rf0.length) { st0.teamAsk = st0.teamAsk || {}; st0.teamAsk[route] = { at: Date.now(), msgId: m.key?.id || null, phones: ph0, refs: rf0 }; }
+      // BILLER_FIXED_UNQUOTED_08DEC2026: keep our team's last line here ("Please check 500MB"), so a bare
+      // "Fixed sir" from the supplier can be tied to the plan our team raised.
+      if (tt0) { st0.lastTeamText = st0.lastTeamText || {}; st0.lastTeamText[route] = { at: Date.now(), text: String(tt0).slice(0, 300) }; }
       _write(SENT, st0);
       // BILLER_FUNDING_CONFIRM_02DEC2026: remember a funding ask and read the wallet now, so "done" can be checked.
       if (FUND_ROUTES.includes(route) && FUND_ASK_RX.test(String(tt0 || ''))) {
@@ -698,6 +701,18 @@ export async function handleRouteInbound(m) {
           _answerBiller(m, route, r2, st2).catch(() => {});
           return true;
         }
+      }
+      // BILLER_FIXED_UNQUOTED_08DEC2026 (COO 8 Dec 2026): our team wrote "Please check 500MB" in the Mdollas
+      // group, Mdollas answered "Fixed sir" without quoting anything, and the bot logged it as not for us:
+      // no retry, no answer. "When Mdollas said fixed, it doesn't retry the transaction to be sure it is
+      // truly fixed or not and revert back to Mdollas." A supplier line that says it is fixed/done/working,
+      // inside a conversation with us, now runs the same guarded resend as a "plan is back" notice
+      // (_restoredResend: only orders the supplier confirms failed, once each, retry lock, stops after
+      // 3 that do not go through) for the plan named in their line or in our team's last line, and the
+      // outcome is posted back to them in the chat.
+      if (why && why !== 'bare-acknowledgement' && RESEND_PROVIDER[route] && _saysFixed(route, text)) {
+        await _fixedUnquoted(m, route, text, s);
+        return true;
       }
       if (why) { try { _ctx.log.info({ route, why, text: String(text || '').slice(0, 60) }, 'route-reply-not-for-us'); } catch (_) {} return true; }
     }
@@ -954,6 +969,43 @@ async function _restoredResend(m, route, text, nk) {
   } catch (e) { _ctx.log.error({ err: e?.message, route }, 'restored result reply failed'); }
 }
 
+// BILLER_FIXED_UNQUOTED_08DEC2026: see the call site in handleRouteInbound.
+const FIXED_WORD_RX = /\b(fixed|resolved|sorted|rectified|restored|done|treated|working( now| fine| again)?|going( now| through| fine)?|now (working|going|active)|is back|are back|back (up|on|now|online|to normal)|all good|ok now|fine now)\b/i;
+function _saysFixed(route, text) {
+  const t = String(text || '').trim();
+  if (!t || t.length > 200 || /\?\s*$/.test(t)) return false;
+  if (FAILED_RX.test(t) || NOT_GOING_RX.test(t) || /\bnot (yet )?(back|restored|resolved|fixed|done|sorted)\b/i.test(t)) return false;
+  if (/\b(checking|will check|looking into|on it|wait|hold)\b/i.test(t)) return false;
+  return FIXED_WORD_RX.test(t) || _saysDone(route, t);
+}
+function _planFrom(text) {
+  const t = String(text || '');
+  const sz = t.match(SIZE_RX);
+  return { size: sz ? sz[1] + (/^m/i.test(sz[2]) ? 'MB' : 'GB') : '', validity: _detect(t, VALIDITY_RX) };
+}
+async function _fixedUnquoted(m, route, text, s) {
+  const now = Date.now();
+  const prev = ((s.fixedAt || {})[route]) || 0;
+  if (now - prev < 10 * 60 * 1000) { try { _ctx.log.info({ route, text: String(text).slice(0, 60) }, 'route-fixed-unquoted-dup'); } catch (_) {} return; }
+  let plan = _planFrom(text);
+  const team = (s.lastTeamText || {})[route];
+  if (!plan.size && team && now - team.at < 2 * 3600 * 1000) plan = _planFrom(team.text);
+  const nk = { kind: 'restored', network: '', service: '', size: plan.size, validity: plan.validity };
+  const label = _planLabel(nk);
+  try {
+    const s1 = _read(SENT, { byMsg: {}, byRef: {} }); s1.fixedAt = s1.fixedAt || {}; s1.fixedAt[route] = now; _write(SENT, s1);
+    const who = _firstName(m);
+    const ack = (who ? `Thanks ${who}.` : 'Thanks.') + ' We are retrying our pending ' + (label ? label + ' ' : '') + 'orders with you now to confirm, and will post the result here.';
+    const sock = _ctx.getSock();
+    const r = loadRoutes()[route];
+    const jid = r.type === 'group' ? r.jid : m.key.remoteJid;
+    const sent = await sock.sendMessage(jid, { text: _ctx.waSafe(ack) }, { quoted: m });
+    const s2 = _read(SENT, { byMsg: {}, byRef: {} }); s2.acks = s2.acks || {}; if (sent?.key?.id) s2.acks[sent.key.id] = new Date().toISOString(); _write(SENT, s2);
+    _ctx.log.info({ route, size: nk.size, validity: nk.validity, fromTeam: !_planFrom(text).size && !!nk.size, text: String(text).slice(0, 60) }, 'route-fixed-unquoted');
+  } catch (e) { _ctx.log.error({ err: e?.message, route }, 'fixed-unquoted ack failed'); }
+  _restoredResend(m, route, text, nk).catch((e) => _ctx.log.error({ err: e?.message, route }, 'fixed-unquoted resend failed'));
+}
+
 async function _handleNotice(m, route, text, nk) {
   try {
     const what = _svcLabel(nk.network, nk.service);
@@ -1160,4 +1212,4 @@ export function registerChannelRoutes(app) {
   });
 }
 
-export { _noCode };
+export { _noCode, _saysFixed, _planFrom };
