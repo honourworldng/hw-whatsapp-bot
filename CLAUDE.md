@@ -1100,3 +1100,14 @@ base Halo searches, with source `staff_teach`). `fix T-<n>: <answer>` rewrites a
 draft, `reject T-<n> <reason>` drops it, `teach list` shows the queue. Code: `teach.js`
 (parsing, handlers) + `teach_store.py` (pymongo). If a staff member asks you how to
 teach Halo something, point them to this command; never write to n8n.Faqs yourself.
+
+## Retry pending + restock commands (9 Dec 2026)
+
+- "Retry the pending MTN Share transactions on the Admin" (any network/kind words, typos like "MN" ok)
+  is handled by the bot itself, not by you: it lists the matching pending orders, waits for YES
+  (2 minutes), then retries each ONCE through the Admin's Retry endpoint (retry_pending.py). It never
+  refunds and never retries twice. The status shortcut no longer answers messages that ask for an action.
+- Ringo restock ("Buy 50K Airtel airtime from Ringo on Oluwaseun's number") now finds the SIM by name OR
+  phone number and signs in again when the stored Admin token has expired. Since 25 Nov the API no longer
+  sends the 2FA secret at login, so the bot's own sign-in needs `admin_totp_secret` in
+  /var/www/honour_world/config.json (the COO adds it; never ask staff for it in chat).
