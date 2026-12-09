@@ -61,6 +61,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 // OPS_STATUS_16NOV2026 (COO): instant live-status answer, no AI needed.
 const STATUS_RX = /\b(what'?s|what is|whats)\s+(happening|going on|up)\b|\bstatus\b|\bany (issue|issues|problem|problems|update|updates)\b|\bpending( transactions?| orders?)?\b.*\b(admin|now|today)?\b|^\s*(update|updates|report)\s*\??\s*$/i;
+const ACTION_WORD_RX = /\b(re-?try|resend|re-?send|refund|fail|reverse|buy|load|restock|top\s*up|fund|disable|enable|switch|deliver|mark)\b/i;
 const CLAUDE_AUTH_FAIL_RX = /(\b401\b|oauth|failed to authenticate|re-?authenticate|not logged in|invalid api key|authentication_error)/i;
 function _opsStatus() {
   return new Promise((resolve) => {
@@ -354,9 +355,11 @@ if (_HW_MONGO_URL) {
 function _readAdminCreds() {
   try {
     const cfg = JSON.parse(fs.readFileSync(HW_RETRY_CONFIG_PATH, 'utf8'));
-    return { email: cfg.admin_email || '', password: cfg.admin_password || '' };
+    // ADMIN_TOTP_LOCAL_09DEC2026: since API #408 (25 Nov) the login reply no longer carries the
+    // 2FA secret (correctly), so the bot's own sign-in needs the secret saved here, root-only.
+    return { email: cfg.admin_email || '', password: cfg.admin_password || '', totp: cfg.admin_totp_secret || '' };
   } catch (_) {
-    return { email: '', password: '' };
+    return { email: '', password: '', totp: '' };
   }
 }
 
@@ -413,7 +416,7 @@ function _generateTotp(secretBase32) {
 }
 
 async function _loginAsAdmin() {
-  const { email, password } = _readAdminCreds();
+  const { email, password, totp } = _readAdminCreds();
   if (!email || !password) {
     throw new Error('admin_email / admin_password missing from config.json');
   }
@@ -424,9 +427,9 @@ async function _loginAsAdmin() {
   });
   const d1 = await r1.json().catch(() => ({}));
   const preToken = d1?.token;
-  const twofaSecret = d1?.data?.is2FASecret;
+  const twofaSecret = d1?.data?.is2FASecret || totp;
   if (!preToken) throw new Error(`login step 1 failed (${r1.status}): ${JSON.stringify(d1).slice(0, 180)}`);
-  if (!twofaSecret) throw new Error('login step 1 returned no 2FA secret');
+  if (!twofaSecret) throw new Error('no 2FA secret: the API no longer sends it, add admin_totp_secret to config.json');
   const otp = _generateTotp(twofaSecret);
   const r2 = await fetch(`${HW_API_BASE}/api/v2/user/is2fa-authenticate`, {
     method: 'PUT',
@@ -2110,35 +2113,55 @@ function _parseRestockAmount(text) {
   return Math.round(v);
 }
 
+// RESTOCK_SIGNIN_AND_PHONE_09DEC2026 (COO 9 Dec): "Buy 50K Airtel Airtime from Ringo on Oluwaseun's
+// number" got "I know these Airtel lines: none". The bot used the sender's stored Admin token, which had
+// expired, so the SIM list came back empty and that was reported as "no SIMs". Now every Admin call goes
+// through _apiFetch (signs in again when needed), a failed sign-in is said plainly, and the SIM can be
+// named by its phone number as well as by its owner's name.
+const _digits = (s) => String(s || '').replace(/\D/g, '');
+const _localPhone = (p) => { const d = _digits(p); return d.startsWith('234') && d.length === 13 ? '0' + d.slice(3) : (d.length === 10 ? '0' + d : d); };
+
 bot.onText(/^(?=[\s\S]*\b(?:ringo|restock)\b)(?=[\s\S]*\b(?:buy|load|restock|top\s*up)\b)[\s\S]+$/i, async (msg) => {
   if (msg.chat.type !== 'private') return;
   const sender = _findUserByTelegramId(msg.from?.id);
   if (!sender) return bot.sendMessage(msg.chat.id, 'You must /start first.');
   if (sender.permission !== 'full') return bot.sendMessage(msg.chat.id, 'Only John and Bukunmi can buy airtime stock through the bot.');
   const text = String(msg.text || '');
-  const jwt = _getAdminJwt(sender.phone);
-  if (!jwt) return bot.sendMessage(msg.chat.id, 'No admin sign-in on file for you. Run /setadmin first.');
 
-  const amount = _parseRestockAmount(text);
-  if (!amount || amount < 100) return bot.sendMessage(msg.chat.id, 'How much should I buy? Example: Buy 50K Airtel Airtime on Oluwaseun\'s number via Ringo API and record it');
+  // Amount: ignore any phone number in the message before reading the amount.
+  const amount = _parseRestockAmount(text.replace(/(?:\+?234|0)\d{10}/g, ' '));
+  if (!amount || amount < 100) return bot.sendMessage(msg.chat.id, 'How much should I buy? Example: Buy 50K Airtel Airtime on Oluwaseun\'s number via Ringo and record it');
   if (amount > 500000) return bot.sendMessage(msg.chat.id, 'The most I can buy through Ringo in one order is ₦500,000. Split it into smaller orders.');
   const netM = text.match(/\b(MTN|AIRTEL|GLO|9MOBILE|T2MOBILE|ETISALAT)\b/i);
   let network = netM ? netM[1].toUpperCase() : null;
   if (network === '9MOBILE' || network === 'ETISALAT') network = 'T2MOBILE';
 
   let gateways = [];
+  let listOk = false;
   try {
-    const r = await fetch(`${HW_API_BASE}/api/v2/sim-gateway`, { headers: { Authorization: jwt, 'frontend-source': 'admin' } });
+    const r = await _apiFetch(sender.phone, `${HW_API_BASE}/api/v2/sim-gateway`);
     const j = await r.json().catch(() => ({}));
-    gateways = Array.isArray(j?.data) ? j.data : [];
+    listOk = r.ok && Array.isArray(j?.data);
+    gateways = listOk ? j.data : [];
+    if (!listOk) _appendAudit(`${new Date().toISOString()} RESTOCK_SIMLIST_FAIL sender=${sender.name} http=${r.status}`);
   } catch (e) {
-    return bot.sendMessage(msg.chat.id, 'I could not load the SIM list. Try again in a minute.');
+    _appendAudit(`${new Date().toISOString()} RESTOCK_SIMLIST_FAIL sender=${sender.name} err=${e.message}`);
   }
+  if (!listOk) {
+    return bot.sendMessage(msg.chat.id, 'I could not sign in to the Admin, so I cannot see the SIMs or buy right now. Nothing was bought. Ask Claude on the Mac to do it, or buy it in the Admin Inventory page.');
+  }
+
   const lower = text.toLowerCase();
-  let matches = gateways.filter((g) => {
-    const name = String(g.name || '').toLowerCase().trim();
-    return name && new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:'s|s)?\\b`, 'i').test(lower);
-  });
+  const phonesInText = (text.match(/(?:\+?234|0)\d{10}/g) || []).map(_localPhone);
+  let matches = [];
+  if (phonesInText.length) matches = gateways.filter((g) => phonesInText.includes(_localPhone(g.phone)));
+  if (!matches.length) {
+    matches = gateways.filter((g) => {
+      const name = String(g.name || '').toLowerCase().trim();
+      // Names like "Oluwaseun's", "Oluwaseun’s" and "Oluwaseuns" all count.
+      return name && new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:['’]s|s)?\\b`, 'i').test(lower);
+    });
+  }
   if (network) matches = matches.filter((g) => String(g.network || '').toUpperCase() === network);
   const active = matches.filter((g) => g.status === 'active');
   if (active.length) matches = active;
@@ -2146,11 +2169,11 @@ bot.onText(/^(?=[\s\S]*\b(?:ringo|restock)\b)(?=[\s\S]*\b(?:buy|load|restock|top
     const names = gateways
       .filter((g) => !network || String(g.network || '').toUpperCase() === network)
       .filter((g) => g.status === 'active')
-      .map((g) => `${g.name} (${_netWord(String(g.network).toUpperCase())})`);
+      .map((g) => `${g.name} (${_netWord(String(g.network).toUpperCase())}${g.phone ? ' ' + _spacePhone(_localPhone(g.phone)) : ''})`);
     return bot.sendMessage(msg.chat.id, `Whose SIM should I load? I know these${network ? ` ${_netWord(network)}` : ''} lines: ${names.join(', ') || 'none'}.`);
   }
   if (matches.length > 1) {
-    return bot.sendMessage(msg.chat.id, `That name matches more than one SIM: ${matches.map((g) => `${g.name} ${_netWord(String(g.network).toUpperCase())}`).join(', ')}. Say the network too, e.g. Buy 50K Airtel airtime on ${matches[0].name}'s number via Ringo.`);
+    return bot.sendMessage(msg.chat.id, `That matches more than one SIM: ${matches.map((g) => `${g.name} ${_netWord(String(g.network).toUpperCase())}`).join(', ')}. Say the network too, e.g. Buy 50K Airtel airtime on ${matches[0].name}'s number via Ringo.`);
   }
   const gw = matches[0];
   const gwNet = String(gw.network || '').toUpperCase();
@@ -2159,6 +2182,7 @@ bot.onText(/^(?=[\s\S]*\b(?:ringo|restock)\b)(?=[\s\S]*\b(?:buy|load|restock|top
   const phone = String(gw.phone || '');
 
   const requestKey = `wa-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  _pendingRetry.delete(msg.chat.id);
   _pendingRestock.set(msg.chat.id, {
     expiresAt: Date.now() + RESTOCK_WINDOW_MS,
     op: { gatewayId: gw._id, gatewayName: gw.name, network: gwNet, phone, amount, requestKey },
@@ -2167,15 +2191,88 @@ bot.onText(/^(?=[\s\S]*\b(?:ringo|restock)\b)(?=[\s\S]*\b(?:buy|load|restock|top
   _appendAudit(`${new Date().toISOString()} RESTOCK_PROPOSED sender=${sender.name}/${sender.phone} gw=${gw.name}/${gwNet} amount=${amount} key=${requestKey}`);
   return bot.sendMessage(
     msg.chat.id,
-    `Buy ${_ngn(amount)} ${_netWord(gwNet)} airtime from Ringo for ${gw.name}'s line${phone ? ` ${_spacePhone(phone)}` : ''} and record it in the airtime ledger?\n\n` +
+    `Buy ${_ngn(amount)} ${_netWord(gwNet)} airtime from Ringo for ${gw.name}'s line${phone ? ` ${_spacePhone(_localPhone(phone))}` : ''} and record it in the airtime ledger?\n\n` +
     `Ringo takes it from our Ringo wallet straight away and it cannot be reversed once it lands.\n\n` +
     `Reply YES within 2 minutes to buy. Anything else cancels.`,
   );
 });
 
-// YES only counts while a restock is waiting for this chat; otherwise the message goes on
+// BOT_RETRY_PENDING_09DEC2026 (COO 9 Dec): "Retry the pending MTN Share transactions on the Admin".
+// Lists the matching pending orders, waits for YES, then retries each ONCE through the Admin's own
+// Retry (retry_pending.py, same endpoint as the button: biller verify and double-delivery guards
+// apply). It never retries again by itself and never refunds.
+const RETRY_WINDOW_MS = 2 * 60 * 1000;
+const _pendingRetry = new Map(); // chatId -> { refs, expiresAt, sender, label }
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of _pendingRetry) if (now > v.expiresAt) _pendingRetry.delete(k);
+}, 30000);
+const RETRY_PY = path.join(path.dirname(new URL(import.meta.url).pathname), 'retry_pending.py');
+function _runRetryPy(args, timeoutMs) {
+  return new Promise((resolve) => {
+    const ch = spawn('python3', [RETRY_PY, ...args], { timeout: timeoutMs });
+    let out = '', err = '';
+    ch.stdout.on('data', (d) => { out += d; });
+    ch.stderr.on('data', (d) => { err += d; });
+    ch.on('close', () => {
+      try { resolve(JSON.parse(out.trim().split('\n').pop())); }
+      catch (_) { resolve({ error: (err || out || 'no output').slice(-300) }); }
+    });
+  });
+}
+
+bot.onText(/^(?=[\s\S]*\b(?:re-?try|resend|re-?send)\b)(?=[\s\S]*\bpending\b)(?![\s\S]*TN\|)[\s\S]{0,200}$/i, async (msg) => {
+  if (msg.chat.type !== 'private') return;
+  const sender = _findUserByTelegramId(msg.from?.id);
+  if (!sender) return bot.sendMessage(msg.chat.id, 'You must /start first.');
+  if (sender.permission !== 'full') return bot.sendMessage(msg.chat.id, 'Retrying orders from the bot is for John and Bukunmi. I can still tell you what is pending.');
+  const words = String(msg.text || '').replace(/\b(re-?try|resend|re-?send|the|all|pending|transactions?|orders?|on|in|from|admin|please|pls|now)\b/gi, ' ');
+  const r = await _runRetryPy(['list', ...words.split(/\s+/).filter(Boolean)], 60000);
+  if (r.error) {
+    _appendAudit(`${new Date().toISOString()} RETRY_LIST_FAIL sender=${sender.name} err=${String(r.error).slice(0, 160)}`);
+    return bot.sendMessage(msg.chat.id, 'I could not read the pending orders just now. Nothing was retried. Try again in a minute.');
+  }
+  const label = [...(r.filters?.networks || []), ...(r.filters?.kinds || []).map((k) => k.toUpperCase())].join(' ') || 'all';
+  const free = (r.orders || []).filter((o) => !o.busy);
+  if (!free.length) {
+    const busy = (r.orders || []).length;
+    return bot.sendMessage(msg.chat.id, busy
+      ? `There ${busy === 1 ? 'is 1' : `are ${busy}`} ${label} pending, but a retry is already running on ${busy === 1 ? 'it' : 'them'}. I left ${busy === 1 ? 'it' : 'them'} alone.`
+      : `There are no ${label === 'all' ? '' : label + ' '}pending orders on the Admin right now.`);
+  }
+  _pendingRestock.delete(msg.chat.id);
+  _pendingRetry.set(msg.chat.id, { refs: free.map((o) => o.ref), expiresAt: Date.now() + RETRY_WINDOW_MS, sender, label });
+  _appendAudit(`${new Date().toISOString()} RETRY_PROPOSED sender=${sender.name}/${sender.phone} filter=${label} n=${free.length}`);
+  const lines = free.map((o) => `- ${o.short}, ${o.category}, ${o.number}, since ${o.when}`);
+  const more = r.total > (r.orders || []).length ? `\n(${r.total - r.orders.length} more not shown; I will do these first.)` : '';
+  return bot.sendMessage(msg.chat.id,
+    `${free.length} ${label === 'all' ? '' : label + ' '}order${free.length === 1 ? '' : 's'} pending:\n${lines.join('\n')}${more}\n\n` +
+    `Retry ${free.length === 1 ? 'it' : 'each one'} once now, like pressing Retry on the Admin? Reply YES within 2 minutes. Anything else cancels.`);
+});
+
+// YES only counts while a restock or a retry is waiting for this chat; otherwise the message goes on
 // to the normal handlers as before.
-bot.onText({ [Symbol.match]: (s) => (_pendingRestock.size && /^\s*yes\s*[.!]?\s*$/i.test(String(s || '')) ? [s] : null) }, async (msg) => {
+bot.onText({ [Symbol.match]: (s) => ((_pendingRestock.size || _pendingRetry.size) && /^\s*yes\s*[.!]?\s*$/i.test(String(s || '')) ? [s] : null) }, async (msg) => {
+  const rt = _pendingRetry.get(msg.chat.id);
+  if (rt && Date.now() <= rt.expiresAt) {
+    _pendingRetry.delete(msg.chat.id);
+    await bot.sendMessage(msg.chat.id, `Retrying ${rt.refs.length} order${rt.refs.length === 1 ? '' : 's'} now, one at a time...`);
+    const res = await _runRetryPy(['run', ...rt.refs], 30 * 60 * 1000);
+    if (res.error) {
+      _appendAudit(`${new Date().toISOString()} RETRY_RUN_FAIL sender=${rt.sender.name} err=${String(res.error).slice(0, 160)}`);
+      return bot.sendMessage(msg.chat.id, 'Something went wrong while retrying, so I do not know how far it got. Do not retry again yet: check the Admin first.');
+    }
+    const word = { delivered: 'delivered', failed: 'failed', 'not delivered': 'still not delivered', skipped: 'skipped', unclear: 'no clear answer, check the Admin' };
+    const out = (res.results || []).map((x) => {
+      const short = String(x.ref).split('|').slice(0, 3).join('|');
+      const why = x.why ? ` (${x.why})` : (x.result !== 'delivered' && x.msg ? `: "${String(x.msg).slice(0, 120)}"` : '');
+      return `- ${short}: ${word[x.result] || x.result}${why}`;
+    });
+    const n = (k) => (res.results || []).filter((x) => x.result === k).length;
+    _appendAudit(`${new Date().toISOString()} RETRY_RESULT sender=${rt.sender.name} delivered=${n('delivered')} not=${n('not delivered')} failed=${n('failed')} skipped=${n('skipped')} unclear=${n('unclear')}`);
+    return bot.sendMessage(msg.chat.id, `Done. ${n('delivered')} of ${(res.results || []).length} delivered.\n${out.join('\n')}`);
+  }
+  _pendingRetry.delete(msg.chat.id);
   const p = _pendingRestock.get(msg.chat.id);
   if (!p || Date.now() > p.expiresAt) {
     _pendingRestock.delete(msg.chat.id);
@@ -2184,15 +2281,13 @@ bot.onText({ [Symbol.match]: (s) => (_pendingRestock.size && /^\s*yes\s*[.!]?\s*
   }
   _pendingRestock.delete(msg.chat.id);
   const { op, sender } = p;
-  const jwt = _getAdminJwt(sender.phone);
-  if (!jwt) return bot.sendMessage(msg.chat.id, 'No admin sign-in on file for you. Run /setadmin first.');
   await bot.sendMessage(msg.chat.id, `Buying ${_ngn(op.amount)} ${_netWord(op.network)} airtime for ${op.gatewayName}'s line now...`);
   let status = 0;
   let j = {};
   try {
-    const r = await fetch(`${HW_API_BASE}/api/v2/sim-gateway/restocks/ringo`, {
+    const r = await _apiFetch(sender.phone, `${HW_API_BASE}/api/v2/sim-gateway/restocks/ringo`, {
       method: 'POST',
-      headers: { Authorization: jwt, 'frontend-source': 'admin', 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ gatewayId: op.gatewayId, faceAmount: op.amount, requestKey: op.requestKey, channel: 'WhatsApp bot' }),
     });
     status = r.status;
@@ -2205,7 +2300,7 @@ bot.onText({ [Symbol.match]: (s) => (_pendingRestock.size && /^\s*yes\s*[.!]?\s*
   _appendAudit(`${new Date().toISOString()} RESTOCK_RESULT sender=${sender.name} key=${op.requestKey} http=${status} status=${d.status || ''} ref=${d.ringoRef || ''}`);
   if (status === 201 && d.status === 'delivered') {
     const lines = [
-      `Done. ${_ngn(op.amount)} ${_netWord(op.network)} airtime sent to ${op.gatewayName}'s line ${_spacePhone(d.phone || op.phone)}.`,
+      `Done. ${_ngn(op.amount)} ${_netWord(op.network)} airtime sent to ${op.gatewayName}'s line ${_spacePhone(_localPhone(d.phone || op.phone))}.`,
       `Ringo ref: ${d.ringoRef || '-'}`,
       d.charged != null ? `Ringo charged ${_ngn(d.charged)} (${d.rate}%)` : (d.rate != null ? `Recorded at ${d.rate}% (current ${_netWord(op.network)} rate)` : ''),
       d.restockId ? 'Recorded in the airtime ledger.' : 'Not recorded: there is no rate on file. Record it in Inventory.',
@@ -2215,6 +2310,7 @@ bot.onText({ [Symbol.match]: (s) => (_pendingRestock.size && /^\s*yes\s*[.!]?\s*
   }
   if (j?.duplicate) return bot.sendMessage(msg.chat.id, `That order was already handled (${d.status || 'see Ringo'}). I did not buy again.`);
   if (status === 202) return bot.sendMessage(msg.chat.id, `Ringo has not confirmed it yet. Do not order again: check the Ringo dashboard first.${d.ringoRequestId ? `\nOur reference: ${d.ringoRequestId}` : ''}`);
+  if (status === 401 || status === 403) return bot.sendMessage(msg.chat.id, 'Not bought. I could not sign in to the Admin as a super-admin. Nothing left the Ringo wallet.');
   return bot.sendMessage(msg.chat.id, `Not bought. ${j?.msg || 'The server refused the order.'}`);
 });
 
@@ -2590,7 +2686,9 @@ async function _processClaudePrompt(msg, prompt, user) {
   const text = prompt;
   // OPS_STATUS_16NOV2026: "what is happening?" / "status" / "pending on the Admin" get the live
   // status straight from the database, in about a second, whether or not the AI login works.
-  if (STATUS_RX.test(String(text || '')) && String(text || '').length <= 160 && !/TN\|/i.test(String(text)) && !/\d{10,}/.test(String(text))) {
+  // BOT_COMMANDS_NOT_STATUS_09DEC2026: "Retry the pending MTN Share transactions on the Admin" was answered
+  // with the status board. A message that asks the bot to DO something is never a status question.
+  if (STATUS_RX.test(String(text || '')) && !ACTION_WORD_RX.test(String(text || '')) && String(text || '').length <= 160 && !/TN\|/i.test(String(text)) && !/\d{10,}/.test(String(text))) {
     const status = await _opsStatus();
     _appendAudit(`${new Date().toISOString()} STATUS sender=${user.name}/${user.phone}`);
     try { await bot.sendMessage(msg.chat.id, status); } catch (_) {}
