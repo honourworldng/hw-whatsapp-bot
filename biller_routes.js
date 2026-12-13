@@ -525,8 +525,58 @@ async function _confirmFunding(m, route) {
 
 // Reply in the biller's own chat, quoting their message: thank them and state our record for the order(s).
 // Rate limit: one answer per chat per 10 minutes, never to a reply to our own answer.
+// SUPPLIER_RETRY_ASK_13DEC2026 (COO 13 Dec): Mdollas answered our pending report with "Retry" (and
+// "Kindly push through on your side"), meaning WE should retry. The bot read it as them retrying and
+// asked them to push it. Now a retry ask goes through the guarded fixed-trigger (verify at the supplier,
+// resend ONCE only what the supplier confirms failed, shared once-ever lock with the watchers, so no
+// double delivery) and the reply says what actually happened. Each order gets its own answer slot, so
+// a second order's "Retry" is not muted by the 10-minute limit.
+const RETRY_ASK_RX = /^\s*(?:pls|please|kindly|abeg)?\s*(?:re-?try|retry (?:it|again|now|am)|re-?send (?:it|again)|re-?push)\s*[.!]*\s*$/i;
+const PUSH_YOUR_SIDE_RX = /\b(?:re-?try|re-?send|push|re-?push)\b[^.?!]{0,30}\b(?:your|ur) (?:side|end)\b/i;
+function _isRetryAsk(text) { const x = String(text || ''); return RETRY_ASK_RX.test(x) || PUSH_YOUR_SIDE_RX.test(x); }
+async function _answerRetryAsk(m, route, refs, st) {
+  const s0 = _read(SENT, { byMsg: {}, byRef: {} });
+  s0.lastRetryAsk = s0.lastRetryAsk || {};
+  const key = route + '|' + refs.join(',');
+  if (Date.now() - (s0.lastRetryAsk[key] || 0) < 30 * 60 * 1000) return;
+  s0.lastRetryAsk[key] = Date.now(); _write(SENT, s0);
+  const text = _textOf(m);
+  let trig = null;
+  if (refs.some((r) => (st[r] || {}).state === 'pending')) {
+    trig = await _fixedTrigger(route, text, refs);
+    _ctx.log.info({ route, refs: refs.length, status: trig.status, results: (trig.results || []).map((x) => [x.ref, x.action, x.after]) }, 'route-retry-ask-trigger');
+    st = await _orderStates(refs);
+    for (let i = 0; i < 6 && refs.some((r) => (st[r] || {}).state === 'pending'); i++) {
+      await new Promise((r) => setTimeout(r, 30000));
+      st = await _orderStates(refs);
+    }
+  }
+  const resent = new Set(((trig && trig.results) || []).filter((x) => x.action === 'resent').map((x) => x.ref));
+  const who = _firstName(m);
+  const line = (r) => {
+    const s = (st[r] || {}).state;
+    if (s === 'delivered') return resent.has(r) ? `${r} has gone through after we retried it.` : `${r} has already gone through on our side, so we have not resent it.`;
+    if (s === 'refunded') return `${r} is closed on our side, so we have not resent it.`;
+    if (resent.has(r)) return `${r}: we have retried it on our side and will confirm here once it lands.`;
+    return `${r} still shows as processing at your end, so we have not resent it yet, to avoid a double delivery. Please confirm it failed and we will retry it straight away.`;
+  };
+  const allDone = refs.every((r) => ['delivered', 'refunded'].includes((st[r] || {}).state));
+  const reply = (who ? `Noted, thanks ${who}.` : 'Noted, thanks.') + '\n\n' + refs.map(line).join('\n\n') + (allDone ? '\n\nWe are good on this.' : '');
+  _logConvo({ kind: 'retry-ask', route, who, text: String(text || '').slice(0, 300), refs, states: Object.fromEntries(refs.map((r) => [r, (st[r] || {}).state || 'unknown'])), resent: [...resent], reply });
+  const sock = _ctx.getSock();
+  const rt = loadRoutes()[route];
+  const jid = rt.type === 'group' ? rt.jid : (m.key.remoteJid);
+  const sent = await sock.sendMessage(jid, { text: _ctx.waSafe(reply) }, { quoted: m });
+  const s2 = _read(SENT, { byMsg: {}, byRef: {} });
+  s2.acks = s2.acks || {};
+  if (sent?.key?.id) s2.acks[sent.key.id] = new Date().toISOString();
+  _write(SENT, s2);
+  _ctx.log.info({ route, refs: refs.length, resent: resent.size }, 'route-retry-ask-answer');
+}
+
 async function _answerBiller(m, route, refs, st) {
   try {
+    if (refs.length && _isRetryAsk(_textOf(m))) return await _answerRetryAsk(m, route, refs, st);
     const s0 = _read(SENT, { byMsg: {}, byRef: {} });
     if (Date.now() - ((s0.lastAnswer || {})[route] || 0) < 10 * 60 * 1000) return;
     // Claim the answer slot now, so a second message during the recheck wait does not answer twice.
