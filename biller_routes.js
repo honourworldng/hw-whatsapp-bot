@@ -558,6 +558,9 @@ async function _answerRetryAsk(m, route, refs, st) {
     if (s === 'delivered') return resent.has(r) ? `${r} has gone through after we retried it.` : `${r} has already gone through on our side, so we have not resent it.`;
     if (s === 'refunded') return `${r} is closed on our side, so we have not resent it.`;
     if (resent.has(r)) return `${r}: we have retried it on our side and will confirm here once it lands.`;
+    // RETRY_ASK_TIMEOUT_WORDING_13DEC2026 (COO 13 Dec): when the supplier check did not answer in time
+    // (status timeout/error) we do NOT know their side, so never claim it is "processing at your end".
+    if (!trig || trig.status !== 'done') return `${r}: noted, our team is checking it now and will update you here. We have not resent it yet, to avoid a double delivery.`;
     return `${r} still shows as processing at your end, so we have not resent it yet, to avoid a double delivery. Please confirm it failed and we will retry it straight away.`;
   };
   const allDone = refs.every((r) => ['delivered', 'refunded'].includes((st[r] || {}).state));
