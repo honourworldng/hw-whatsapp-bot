@@ -224,6 +224,75 @@ function _ordersByPhone(phones) {
   });
 }
 const _spaced = (p) => String(p || '').replace(/^(\d{4})(\d{3})(\d{4})$/, '$1 $2 $3');
+
+// ===== GROUP_READER_13DEC2026 (COO 13 Dec 2026) =====
+// "The bot ought to check and read every conversation going on all the groups. MCD dropped this
+// screenshot since and the bot ought to pick it." MCD posted a screenshot of MTN's "gifted 15GB"
+// response with no caption; the bot logged it "answers-our-team / not for us" and nobody saw it.
+// Now every supplier message is read: the text inside a picture is read with Tesseract (local, no
+// customer data leaves the server), order refs AND phone numbers are matched to our orders with that
+// supplier, every message is saved to group_reader.jsonl, and a matched message goes through the
+// normal answer path (_answerBiller: thanks + our record, push or reverse what is still pending).
+const READ_LOG = DIR + '/group_reader.jsonl';
+const ROUTE_PROVIDER = { mdollas: 'mdollas', mcd: 'mcd', vtuplug: 'vtuplug', ringo: 'ringo', cash2bill: 'cash2bill', merrybills: 'merrybills', autosync: 'autosyncng' };
+function _ocrIfImage(m, route) {
+  return new Promise(async (resolve) => {
+    try {
+      const msg = m.message || {}; const inner = msg.ephemeralMessage?.message || msg.viewOnceMessage?.message || msg.viewOnceMessageV2?.message || msg;
+      if (!inner.imageMessage) return resolve('');
+      const { downloadMediaMessage } = await import('@whiskeysockets/baileys');
+      const buf = await downloadMediaMessage(m, 'buffer', {});
+      const dir = DIR + '/group_media/' + route; fs.mkdirSync(dir, { recursive: true });
+      const f = dir + '/' + String(m.key?.id || Date.now()).replace(/[^\w-]/g, '') + '.jpg';
+      fs.writeFileSync(f, buf);
+      execFile('tesseract', [f, 'stdout', '--psm', '6'], { timeout: 30000, maxBuffer: 1024 * 1024 }, (err, out) => {
+        if (err) { try { _ctx.log.warn({ route, err: String(err.message || err).slice(0, 120) }, 'group-reader-ocr-failed'); } catch (_) {} return resolve(''); }
+        resolve(String(out || '').replace(/[ \t]+/g, ' ').replace(/\n{2,}/g, '\n').trim().slice(0, 1500));
+      });
+    } catch (e) { try { _ctx.log.warn({ route, err: String(e?.message || e).slice(0, 120) }, 'group-reader-image-failed'); } catch (_) {} resolve(''); }
+  });
+}
+// Phone numbers in the message (or in the picture) -> our latest order to that number WITH THIS supplier.
+async function _refsFromPhones(route, txt) {
+  const prov = ROUTE_PROVIDER[route];
+  const phones = _phonesIn(txt);
+  if (!prov || !phones.length) return [];
+  const got = await _ordersByPhone(phones);
+  return Object.values(got || {}).filter((x) => x && x.ref && String(x.provider || '').toLowerCase() === prov).map((x) => x.ref);
+}
+function _logGroupRead(m, route, text, ocr, refs) {
+  try {
+    fs.appendFileSync(READ_LOG, JSON.stringify({ at: new Date().toISOString(), route, id: m.key?.id || null, who: m.pushName || null,
+      text: text ? String(text).slice(0, 600) : null, ocr: ocr ? String(ocr).slice(0, 800) : null, media: _hasMedia(m), refs: refs || [] }) + '\n');
+  } catch (_) {}
+}
+// A supplier's claim that does not match our record is a money question: tell the COO and the CEO.
+const CLAIM_DONE_RX = /\b(gifted|delivered|deliver(ed)? already|successful(ly)?|it has gone|gone through|went through|credited)\b/i;
+const CLAIM_REVERSED_RX = /\b(revers\w*|refund\w*|rejected|not successful|unsuccessful|failed)\b/i;
+async function _mismatchAlert(route, theirText, refs, st, who) {
+  try {
+    const sock = _ctx.getSock(); if (!sock) return;
+    const s0 = _read(SENT, { byMsg: {}, byRef: {} }); s0.mismatch = s0.mismatch || {};
+    const lines = [];
+    for (const r of refs) {
+      const state = (st[r] || {}).state;
+      const key = route + '|' + r;
+      if (s0.mismatch[key] && Date.now() - s0.mismatch[key] < 24 * 3600 * 1000) continue;
+      let why = '';
+      if (CLAIM_DONE_RX.test(theirText) && !CLAIM_REVERSED_RX.test(theirText) && ['refunded', 'failed'].includes(state)) why = `says it was delivered, but our record shows it ${state === 'refunded' ? 'refunded to the customer' : 'failed'}. Check before anything is resent (the customer may have it free).`;
+      else if (CLAIM_REVERSED_RX.test(theirText) && !CLAIM_DONE_RX.test(theirText) && state === 'delivered') why = 'says it was reversed or failed, but our record shows it delivered. Check whether the customer really got it.';
+      if (!why) continue;
+      s0.mismatch[key] = Date.now();
+      lines.push(`• ${r}: ${(LABEL[route] || route)}${who ? ' (' + who + ')' : ''} ${why}`);
+    }
+    if (!lines.length) return;
+    _write(SENT, s0);
+    const msgText = '⚠️ Supplier message does not match our record\n\n' + lines.join('\n') + '\n\nTheir words: "' + String(theirText).slice(0, 300) + '"';
+    for (const ph of [COO_PHONE, '2348168867154']) { try { await sock.sendMessage(_ctx.toJid(ph), { text: _ctx.waSafe(msgText) }); } catch (_) {} }
+    _ctx.log.info({ route, refs: lines.length }, 'group-reader-mismatch-alert');
+  } catch (_) {}
+}
+
 async function _askWhyResent(m, route, ask) {
   try {
     const s0 = _read(SENT, { byMsg: {}, byRef: {} });
@@ -462,8 +531,8 @@ async function _answerBiller(m, route, refs, st) {
     if (Date.now() - ((s0.lastAnswer || {})[route] || 0) < 10 * 60 * 1000) return;
     // Claim the answer slot now, so a second message during the recheck wait does not answer twice.
     s0.lastAnswer = s0.lastAnswer || {}; s0.lastAnswer[route] = Date.now(); _write(SENT, s0);
-    const theirText = _textOf(m);
-    const saysDone = _saysDone(route, theirText);
+    const theirText = m._hwReadText || _textOf(m); // GROUP_READER_13DEC2026: includes text read from a picture
+    const saysDone = _saysDone(route, theirText) || (!!m._hwReadText && CLAIM_DONE_RX.test(theirText) && !CLAIM_REVERSED_RX.test(theirText));
     // BILLER_FIXED_TRIGGER_02DEC2026: they say it is done/fixed but we still show pending -> ask the
     // primary to verify at the supplier now and resend (once) whatever the supplier says failed.
     let trig = null;
@@ -481,6 +550,7 @@ async function _answerBiller(m, route, refs, st) {
       }
       _ctx.log.info({ route, refs: refs.length, after: refs.map((r) => (st[r] || {}).state) }, 'route-done-recheck');
     }
+    _mismatchAlert(route, theirText, refs, st, m.pushName || null).catch(() => {}); // GROUP_READER_13DEC2026
     const who = _firstName(m);
     const short = (r) => String(r).split('|').slice(0, 3).join('|') === r ? r : r;
     let reply = '';
@@ -630,21 +700,30 @@ export async function handleRouteInbound(m) {
   try {
     // ROUTE_INBOUND_DEBUG_14NOV2026: what arrived (keys, quoted id, first words), to see why group replies were not relayed.
     try { _ctx.log.info({ route, keys: Object.keys(m.message || {}), quoted: _quotedId(m), text: String(_textOf(m)).slice(0, 80), participant: m.key?.participant || null }, 'route-inbound'); } catch (_) {}
-    const text = _textOf(m);
+    const text0 = _textOf(m);
+    // GROUP_READER_13DEC2026: read the text inside a picture too, and use caption + picture text below.
+    const _ocr = ORDER_ROUTES.includes(route) ? await _ocrIfImage(m, route) : '';
+    const text = _ocr ? ((text0 ? text0 + '\n' : '') + _ocr) : text0;
+    if (_ocr) m._hwReadText = text;
     _learnOutcomes();
     const s = _pruneSent(_read(SENT, { byMsg: {}, byRef: {} }));
     const q = _quotedId(m);
     let refs = [];
     if (q && s.byMsg[q] && s.byMsg[q].route === route) refs = s.byMsg[q].refs || [];
     const quotedOurs = !!(q && s.byMsg[q] && s.byMsg[q].route === route);
-    const named = _refsIn(text).filter((r) => s.byRef[r] && s.byRef[r].route === route);
+    const namedOurs = _refsIn(text).filter((r) => s.byRef[r] && s.byRef[r].route === route);
+    // GROUP_READER_13DEC2026: no ref named? A phone number in their message or picture ties it to our order with them.
+    const phoneRefs = (!namedOurs.length && !quotedOurs && ORDER_ROUTES.includes(route)) ? await _refsFromPhones(route, text) : [];
+    const named = Array.from(new Set([...namedOurs, ...phoneRefs]));
+    if (phoneRefs.length && !m._hwReadText) m._hwReadText = text;
+    _logGroupRead(m, route, text0, _ocr, named);
     refs = Array.from(new Set([...named, ...(named.length ? [] : refs)]));
     const isDm = routes[route].type === 'dm';
     // BILLER_REPLY_HANDLING_14NOV2026 (COO: the bot must respond to billers' replies). Any message in a
     // biller chat within 6 h of our last report there counts as a reply (billers rarely quote us).
     const lastOurs = Object.values(s.byMsg).filter((v) => v.route === route).map((v) => Date.parse(v.at)).sort((a, b) => b - a)[0] || 0;
     const recent = Date.now() - lastOurs < (isDm ? 48 : 6) * 3600 * 1000;
-    const notice = !refs.length && NOTICE_RX.test(text);
+    const notice = !refs.length && NOTICE_RX.test(text0);
     if (s.acks && q && s.acks[q]) return true; // a reply to our own thank-you: never answer it (no loops)
     // BILLER_CONVERSATION_AWARE_18NOV2026 (COO 18 Nov): a biller message that neither quotes our report
     // nor names one of our refs is only treated as an answer to us when nothing else explains it:
@@ -660,11 +739,11 @@ export async function handleRouteInbound(m) {
       const why = q ? 'quotes-another-message'
         : (((s.lastTeam || {})[route] || 0) > lastOurs && Date.now() - ((s.lastTeam || {})[route] || 0) < 60 * 60 * 1000) ? 'answers-our-team'
         : (Date.now() - convoAt < 15 * 60 * 1000) ? 'mid-conversation'
-        : (BARE_ACK_RX.test(String(text || '')) && !_hasMedia(m)) ? 'bare-acknowledgement' : null;
+        : (BARE_ACK_RX.test(String(text0 || '')) && !_hasMedia(m)) ? 'bare-acknowledgement' : null;
       // BILLER_FUNDING_CONFIRM_02DEC2026: they are answering our team's funding ask ("Done", "Sent", "Funded").
       const fa = (s.fundAsk || {})[route];
       if (fa && !fa.answered && Date.now() - fa.at < 3 * 3600 * 1000 && (q ? q === fa.msgId : true)
-          && FUND_DONE_RX.test(String(text || '')) && !FUND_NOT_YET_RX.test(String(text || '')) && !FAILED_RX.test(String(text || ''))) {
+          && FUND_DONE_RX.test(String(text0 || '')) && !FUND_NOT_YET_RX.test(String(text0 || '')) && !FAILED_RX.test(String(text0 || ''))) {
         _confirmFunding(m, route).catch(() => {});
         return true;
       }
@@ -673,11 +752,11 @@ export async function handleRouteInbound(m) {
       }
       // STOCK_OUT_NOTICE_27NOV2026: a stock-out is answered even inside a conversation (only this kind;
       // other notice words mid-conversation stay ignored, see BILLER_NOTICE_NEGATION_21NOV2026).
-      const nkS = (why && why !== 'bare-acknowledgement' && ORDER_ROUTES.includes(route)) ? _classifyNotice(text) : null;
-      if (nkS && (nkS.kind === 'stock' || nkS.kind === 'restored')) { await _handleNotice(m, route, text, nkS); return true; }
+      const nkS = (why && why !== 'bare-acknowledgement' && ORDER_ROUTES.includes(route)) ? _classifyNotice(text0) : null;
+      if (nkS && (nkS.kind === 'stock' || nkS.kind === 'restored')) { await _handleNotice(m, route, text0, nkS); return true; }
       // RESENT_FOLLOWUP_27NOV2026: they are answering an order our team raised and say they resent it.
       const ask = (s.teamAsk || {})[route];
-      if (why && why !== 'bare-acknowledgement' && ask && RESENT_RX.test(String(text || '')) && Date.now() - ask.at < 6 * 3600 * 1000 && (!q || q === ask.msgId || why !== 'quotes-another-message')) {
+      if (why && why !== 'bare-acknowledgement' && ask && RESENT_RX.test(String(text0 || '')) && Date.now() - ask.at < 6 * 3600 * 1000 && (!q || q === ask.msgId || why !== 'quotes-another-message')) {
         _askWhyResent(m, route, ask).catch(() => {});
         return true;
       }
@@ -687,7 +766,7 @@ export async function handleRouteInbound(m) {
       // reported, and nobody acknowledged it. When the line reports an OUTCOME on one of our recent reports,
       // answer it with our record (same _answerBiller: 10-min rate limit, facts from our DB only).
       // Small talk, greetings and questions to our staff stay theirs.
-      if (why === 'answers-our-team' && ORDER_ROUTES.includes(route) && text && (OUTCOME_TO_TEAM_RX.test(String(text)) || CAUSE_TO_TEAM_RX.test(String(text)))) {
+      if (why === 'answers-our-team' && ORDER_ROUTES.includes(route) && text && (OUTCOME_TO_TEAM_RX.test(String(text0)) || CAUSE_TO_TEAM_RX.test(String(text0)))) {
         const ask2 = (s.teamAsk || {})[route];
         let r2 = (ask2 && Date.now() - ask2.at < 6 * 3600 * 1000 && (ask2.refs || []).length) ? ask2.refs : [];
         r2 = r2.filter((r) => s.byRef[r] && s.byRef[r].route === route);
@@ -710,16 +789,16 @@ export async function handleRouteInbound(m) {
       // (_restoredResend: only orders the supplier confirms failed, once each, retry lock, stops after
       // 3 that do not go through) for the plan named in their line or in our team's last line, and the
       // outcome is posted back to them in the chat.
-      if (why && why !== 'bare-acknowledgement' && RESEND_PROVIDER[route] && _saysFixed(route, text)) {
-        await _fixedUnquoted(m, route, text, s);
+      if (why && why !== 'bare-acknowledgement' && RESEND_PROVIDER[route] && _saysFixed(route, text0)) {
+        await _fixedUnquoted(m, route, text0, s);
         return true;
       }
       if (why) { try { _ctx.log.info({ route, why, text: String(text || '').slice(0, 60) }, 'route-reply-not-for-us'); } catch (_) {} return true; }
     }
     const isOrderRoute = ORDER_ROUTES.includes(route);
     // BILLER_NOTICE_16NOV2026: a notice/broadcast (not a reply quoting our report or naming a ref) gets its own answer.
-    const nk = (!quotedOurs && !named.length) ? _classifyNotice(text) : null;
-    if (isOrderRoute && nk) { await _handleNotice(m, route, text, nk); return true; }
+    const nk = (!quotedOurs && !named.length) ? _classifyNotice(text0) : null;
+    if (isOrderRoute && nk) { await _handleNotice(m, route, text0, nk); return true; }
     if (isOrderRoute && !refs.length && !recent && !notice && !quotedOurs) return true;
     if (!refs.length && (recent || quotedOurs)) {
       // Not named: assume the orders we reported to them most recently (last 6 h, up to 3).
