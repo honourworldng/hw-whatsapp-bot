@@ -574,6 +574,94 @@ async function _answerRetryAsk(m, route, refs, st) {
   _ctx.log.info({ route, refs: refs.length, resent: resent.size }, 'route-retry-ask-answer');
 }
 
+// SUPPLIER_RETRY_ALL_13DEC2026 (COO 13 Dec 2026): "The bot ought to pick what Mdollas sent on his group and
+// act on it accordingly and send the report back to the group." Mdollas wrote "Kindly retry all failed",
+// "Kindly retry all pending on ur side", "Kindly try in 1min". The bot only knew a bare "Retry" about the 3
+// orders in its last post, and its fixed-trigger hand-off waits on the 14-minute pending_redeliver_watch
+// lock, so it timed out and resent nothing. Now any retry ask from a supplier we can verify runs
+// supplier_retry_all.py over EVERY pending order with them (each retried once, only when the supplier
+// confirms it failed, ledger shows one charge, no lock, no recent press: no double delivery), and the
+// outcome is posted back in their chat. "Try in N min" waits N minutes first (max 10). One run per chat
+// at a time; asks during a run or within 3 minutes after it are covered by that run's report.
+const RETRY_ALL_ROUTES = { mdollas: 'mdollas' };
+const RETRY_ALL_RX = /\b(?:re-?try|re-?send|re-?push|try)\b[^.?!\n]{0,25}?\b(?:all|everything|them|the\s+(?:failed|pending))\b/i;
+const RETRY_LATER_RX = /\b(?:re-?try|try|re-?send)\b[^.?!\n]{0,25}?\b(?:in|after)\s*(\d{1,2})\s*(?:mins?|minutes?|m)\b/i;
+const RETRY_NEG_RX = /\b(?:don'?t|dont|do not|stop|hold|no need|avoid|never|not yet)\b/i;
+export function _retryAllAsk(text) {
+  const x = String(text || '').trim();
+  if (!x || x.length > 160) return null;
+  const later = x.match(RETRY_LATER_RX);
+  if (later) return { delayMin: Math.min(10, Math.max(1, Number(later[1]) || 1)) };
+  if (RETRY_NEG_RX.test(x)) return null;
+  if (RETRY_ALL_RX.test(x) || PUSH_YOUR_SIDE_RX.test(x) || RETRY_ASK_RX.test(x)) return { delayMin: 0 };
+  return null;
+}
+const _retryAllRunning = {};
+function _runRetryAll(provider) {
+  return new Promise((resolve) => {
+    execFile('python3', [path.join(path.dirname(new URL(import.meta.url).pathname), 'supplier_retry_all.py'), provider, '--apply'],
+      { timeout: 20 * 60 * 1000, maxBuffer: 1024 * 1024 }, (err, out) => {
+        try { const j = JSON.parse(String(out || '').trim().split('\n').pop() || '{}'); resolve(j.status ? j : { status: 'error', results: [] }); }
+        catch (_) { resolve({ status: 'error', results: [], error: String(err?.message || '').slice(0, 120) }); }
+      });
+  });
+}
+export function _retryAllReport(who, res) {
+  const head = who ? `Noted, thanks ${who}.` : 'Noted, thanks.';
+  if (!res || res.status !== 'done') return head + '\n\nWe could not run the retry on our side just now. Our team will retry them shortly and confirm here.';
+  const rows = res.results || [];
+  const tag = (x) => `${x.short} ${x.phone || ''}`.trim();
+  const ok = rows.filter((x) => x.action === 'delivered');
+  const bad = rows.filter((x) => x.action === 'failed');
+  const inflight = rows.filter((x) => x.action === 'processing' || (x.action === 'skipped' && x.why === 'busy'));
+  const hold = rows.filter((x) => x.action === 'skipped' && (x.why === 'child_open' || String(x.why).startsWith('supplier_')));
+  if (!res.pending) return head + '\n\nNothing is pending with you on our side right now.';
+  const out = [head, '', 'We have retried the pending orders on our side.'];
+  if (ok.length) out.push('', `Delivered now (${ok.length}):`, ...ok.map(tag));
+  if (bad.length) out.push('', `Still failing at your end (${bad.length}):`, ...bad.map((x) => tag(x) + (x.said ? ': ' + x.said : '')));
+  if (inflight.length) out.push('', `Already being handled by our system (${inflight.length}):`, ...inflight.map(tag));
+  if (hold.length) out.push('', `Not resent (${hold.length}), your system does not show them as failed, so we held them to avoid a double delivery. Kindly confirm:`, ...hold.map((x) => tag(x) + (x.said ? ': ' + x.said : '')));
+  if (bad.length) out.push('', 'Kindly check the failed ones and let us know when to retry again.');
+  else if (ok.length && !inflight.length && !hold.length) out.push('', 'All sorted, thank you.');
+  return out.join('\n');
+}
+async function _retryAll(m, route, text, ask) {
+  const s0 = _read(SENT, { byMsg: {}, byRef: {} });
+  s0.lastRetryAll = s0.lastRetryAll || {};
+  if (_retryAllRunning[route] || Date.now() - (s0.lastRetryAll[route] || 0) < 3 * 60 * 1000) {
+    _ctx.log.info({ route, text: String(text).slice(0, 60) }, 'route-retry-all-covered');
+    return;
+  }
+  _retryAllRunning[route] = true;
+  try {
+    const who = _firstName(m);
+    const sock = _ctx.getSock();
+    const rt = loadRoutes()[route];
+    const jid = rt.type === 'group' ? rt.jid : m.key.remoteJid;
+    const say = async (t) => {
+      const sent = await sock.sendMessage(jid, { text: _ctx.waSafe(t) }, { quoted: m });
+      const s2 = _read(SENT, { byMsg: {}, byRef: {} }); s2.acks = s2.acks || {};
+      if (sent?.key?.id) s2.acks[sent.key.id] = new Date().toISOString();
+      _write(SENT, s2);
+    };
+    await say((who ? `Noted, thanks ${who}.` : 'Noted, thanks.') + '\n\n' + (ask.delayMin
+      ? `We will retry all pending orders with you in ${ask.delayMin} minute${ask.delayMin > 1 ? 's' : ''} and post the result here.`
+      : 'We are retrying all pending orders with you now and will post the result here.'));
+    if (ask.delayMin) await new Promise((r) => setTimeout(r, ask.delayMin * 60 * 1000));
+    _ctx.log.info({ route, delayMin: ask.delayMin }, 'route-retry-all-start');
+    const res = await _runRetryAll(RETRY_ALL_ROUTES[route]);
+    const reply = _retryAllReport(who, res);
+    _ctx.log.info({ route, status: res.status, pending: res.pending, results: (res.results || []).map((x) => [x.short, x.action, x.why]) }, 'route-retry-all-result');
+    _logConvo({ kind: 'retry-all', route, who, text: String(text || '').slice(0, 300), results: res.results || [], reply });
+    await say(reply);
+  } catch (e) {
+    _ctx.log.error({ err: e?.message, route }, 'route retry-all failed');
+  } finally {
+    _retryAllRunning[route] = false;
+    const s3 = _read(SENT, { byMsg: {}, byRef: {} }); s3.lastRetryAll = s3.lastRetryAll || {}; s3.lastRetryAll[route] = Date.now(); _write(SENT, s3);
+  }
+}
+
 async function _answerBiller(m, route, refs, st) {
   try {
     if (refs.length && _isRetryAsk(_textOf(m))) return await _answerRetryAsk(m, route, refs, st);
@@ -775,6 +863,9 @@ export async function handleRouteInbound(m) {
     const recent = Date.now() - lastOurs < (isDm ? 48 : 6) * 3600 * 1000;
     const notice = !refs.length && NOTICE_RX.test(text0);
     if (s.acks && q && s.acks[q]) return true; // a reply to our own thank-you: never answer it (no loops)
+    // SUPPLIER_RETRY_ALL_13DEC2026: a supplier asking us to retry (all / pending / failed / in N min).
+    const _ra = RETRY_ALL_ROUTES[route] ? _retryAllAsk(text0) : null;
+    if (_ra) { _retryAll(m, route, text0, _ra).catch((e) => _ctx.log.error({ err: e?.message, route }, 'retry-all failed')); return true; }
     // BILLER_CONVERSATION_AWARE_18NOV2026 (COO 18 Nov): a biller message that neither quotes our report
     // nor names one of our refs is only treated as an answer to us when nothing else explains it:
     //  - it quotes someone else's message (a team member, or the biller's own) -> it answers them;
@@ -803,7 +894,7 @@ export async function handleRouteInbound(m) {
       // STOCK_OUT_NOTICE_27NOV2026: a stock-out is answered even inside a conversation (only this kind;
       // other notice words mid-conversation stay ignored, see BILLER_NOTICE_NEGATION_21NOV2026).
       const nkS = (why && why !== 'bare-acknowledgement' && ORDER_ROUTES.includes(route)) ? _classifyNotice(text0) : null;
-      if (nkS && (nkS.kind === 'stock' || nkS.kind === 'restored')) { await _handleNotice(m, route, text0, nkS); return true; }
+      if (nkS && (nkS.kind === 'stock' || nkS.kind === 'restored' || nkS.kind === 'price')) { await _handleNotice(m, route, text0, nkS); return true; }
       // RESENT_FOLLOWUP_27NOV2026: they are answering an order our team raised and say they resent it.
       const ask = (s.teamAsk || {})[route];
       if (why && why !== 'bare-acknowledgement' && ask && RESENT_RX.test(String(text0 || '')) && Date.now() - ask.at < 6 * 3600 * 1000 && (!q || q === ask.msgId || why !== 'quotes-another-message')) {
@@ -946,7 +1037,7 @@ export function _classifyNotice(text) {
   if ((RESTORED_RX.test(t) || GOING_RX.test(t)) && !/\bnot (yet )?(back|restored|resolved|fixed)\b/i.test(t) && !NOT_GOING_RX.test(t) && !/\?\s*$/.test(t)) kind = 'restored';
   else if (DOWN_RX.test(t) && !/\b(was|were) down\b/i.test(t)) kind = 'down';
   else if (DELAY_RX.test(t)) kind = 'delay';
-  else if (PRICE_RX.test(t) && (network || service)) kind = 'price';
+  else if (PRICE_RX.test(t) && (network || service || (size && /(?:#|₦|\bN)\s?\d/.test(t)))) kind = 'price'; // SUPPLIER_PRICE_NOTICE_13DEC2026
   else if (BROADCAST_RX.test(t) || t.length >= 140) kind = 'info';
   if (!kind) return null;
   // A short line that names no network, no service and reads like no announcement is chat, not a notice.
@@ -1212,6 +1303,14 @@ async function _handleNotice(m, route, text, nk) {
       s2.lastNotice[route] = { sig, at: now };
       _write(SENT, s2);
       _ctx.log.info({ route, kind: nk.kind }, 'route-notice-answered');
+      // SUPPLIER_PRICE_NOTICE_13DEC2026 (COO 13 Dec): Mdollas posted "5gb is now #1450, takes effect by 12am"
+      // and nobody on our side was told. Price changes go to the COO and CEO; the bot changes no price.
+      if (nk.kind === 'price') {
+        const said2 = String(text).replace(/\s+/g, ' ').slice(0, 300);
+        const msg2 = '\u{1F4B0} Price change from ' + (LABEL[route] || route) + (m.pushName ? ' (' + m.pushName + ')' : '') + ':\n\n"' + said2 + '"\n\nNothing has been changed on our side. Our cost and selling prices stay as they are until you approve a change.';
+        for (const ph of [COO_PHONE, '2348168867154']) { try { await sock.sendMessage(_ctx.toJid(ph), { text: _ctx.waSafe(msg2) }); } catch (_) {} }
+        _ctx.log.info({ route }, 'route-price-notice-alert');
+      }
     } catch (e) { _ctx.log.error({ err: e?.message, route }, 'route notice answer failed'); }
     if (nk.kind === 'restored' && RESEND_PROVIDER[route]) _restoredResend(m, route, text, nk).catch((e) => _ctx.log.error({ err: e?.message, route }, 'restored resend failed'));
   }
