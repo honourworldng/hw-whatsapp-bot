@@ -103,9 +103,12 @@ def assess(t):
     phone = (t.get("properties") or {}).get("phone")
     if t.get("provider") != PROVIDER or t.get("code") not in (300, 301, 1003):
         return False, "closed", None
-    deb = db.histories.count_documents({"transaction": t["_id"], "type": "debit"})
-    cr = db.histories.count_documents({"transaction": t["_id"], "type": "credit"})
-    if deb != 1 or cr != 0:
+    # One charge: 0 credits and the debits add up to the order amount exactly. A customer paying partly
+    # from cashback gets two debit rows (e.g. 411.95 + 18.05 = 430); two charges would add up to double.
+    led = list(db.histories.find({"$or": [{"transaction": t["_id"]}, {"item_id": t["item_id"]}]}, {"type": 1, "amount": 1}))
+    debs = [float(x.get("amount") or 0) for x in led if x.get("type") == "debit"]
+    crs = [x for x in led if x.get("type") == "credit"]
+    if not debs or crs or abs(sum(debs) - float(t.get("amount") or 0)) > 0.01:
         return False, "ledger", None
     now = dt.datetime.utcnow()
     if t.get("retryInProgress"):
@@ -145,7 +148,7 @@ def main():
     rows = list(db.transactions.find(
         {"provider": PROVIDER, "code": {"$in": [300, 301, 1003]}, "createdAt": {"$gte": since},
          "originalTransaction": {"$exists": False}, "item_id": {"$regex": "^TN\\|"}},
-        {"item_id": 1, "code": 1, "provider": 1, "reference": 1, "properties": 1, "description": 1,
+        {"item_id": 1, "code": 1, "provider": 1, "amount": 1, "reference": 1, "properties": 1, "description": 1,
          "statusText": 1, "resData": 1, "retryInProgress": 1, "retryDispatchedAt": 1},
     ).sort([("_id", 1)]).limit(MAX_ORDERS))
     results = {}
