@@ -260,6 +260,68 @@ async function _refsFromPhones(route, txt) {
   const got = await _ordersByPhone(phones);
   return Object.values(got || {}).filter((x) => x && x.ref && String(x.provider || '').toLowerCase() === prov).map((x) => x.ref);
 }
+// ===== PLAN_SWITCH_ASK_14DEC2026 (COO 14 Dec 2026) =====
+// Samji (MCD) wrote "10gb to 20gb are disabled for now" and the bot only listed the pending orders.
+// COO: "The bot ought to ask him what we should do with this information, if we should enable it or
+// disable it." When a supplier says a size range is disabled (or back), the bot DMs the COO and CEO the
+// list of OUR plans routed to that supplier in that range and asks whether to switch them off (or on).
+// It never switches anything itself. Once per route + message text per 6 hours.
+const PLAN_OFF_RX = /\b(disabled?|deactivated|switched off|turned off|not available|unavailable|not active|inactive|out of stock|suspended|paused|removed)\b/i;
+const PLAN_ON_RX = /\b(enabled|re-?enabled|activated|re-?activated|available now|now available|back now|is back|are back|restored|active now|now active)\b/i;
+function _sizeRange(text) {
+  const t = String(text || '');
+  const toGb = (n, u) => (/^m/i.test(u) ? Number(n) / 1024 : Number(n));
+  const all = [...t.matchAll(/(\d+(?:\.\d+)?)\s*(gb|mb|g)\b/gi)].map((x) => toGb(x[1], x[2]));
+  if (!all.length) return null;
+  if (all.length >= 2 && /(\d)\s*(gb|mb|g)?\s*(to|-|–|and|till|through)\s*\d/i.test(t)) return [Math.min(...all), Math.max(...all)];
+  if (/\b(above|from|upward|upwards|and above|or more|plus)\b|\+/i.test(t)) return [Math.min(...all), 9999];
+  if (/\b(below|under|less than)\b/i.test(t)) return [0, Math.max(...all)];
+  return [Math.min(...all), Math.max(...all)];
+}
+function _plansAffected(slug, net, lo, hi) {
+  return new Promise((resolve) => {
+    execFile('python3', ['/var/www/honour_world/plans_affected.py', slug, net, String(lo), String(hi)], { timeout: 20000 }, (err, out) => {
+      try { resolve(err ? [] : JSON.parse(String(out || '[]'))); } catch (_) { resolve([]); }
+    });
+  });
+}
+async function _askPlanSwitch(m, route, text) {
+  try {
+    const off = PLAN_OFF_RX.test(text), on = !off && PLAN_ON_RX.test(text);
+    if (!off && !on) return;
+    const range = _sizeRange(text); if (!range) return;
+    const slug = ROUTE_PROVIDER[route]; if (!slug) return;
+    const netHit = NET_RX.slice(0, 4).find(([, rx]) => rx.test(text));
+    const net = netHit ? netHit[0] : 'ANY';
+    const s0 = _read(SENT, { byMsg: {}, byRef: {} }); s0.planAsk = s0.planAsk || {};
+    const key = route + '|' + String(text).toLowerCase().replace(/\s+/g, ' ').slice(0, 80);
+    if (Date.now() - (s0.planAsk[key] || 0) < 6 * 3600 * 1000) return;
+    const plans = await _plansAffected(slug, net, range[0], range[1]);
+    const want = plans.filter((p) => (off ? p.on : !p.on));
+    s0.planAsk[key] = Date.now(); _write(SENT, s0);
+    const who = m.pushName ? ' (' + m.pushName + ')' : '';
+    const line = (p) => `• ${p.network} ${p.size} ${String(p.validity || '').toLowerCase()}, ₦${Number(p.price || 0).toLocaleString('en-NG')} (plan ${p.planId})`;
+    const lines = [`📋 ${LABEL[route] || route.toUpperCase()}${who} says: "${String(text).slice(0, 200)}"`, ''];
+    if (off) {
+      if (want.length) {
+        lines.push(`These plans of ours on ${LABEL[route] || route} are in that range and still ON sale, so customers who buy them now will be stuck pending:`, '', ...want.slice(0, 20).map(line), '',
+          'Should we switch them OFF until they say these sizes are back, or keep them ON? Reply with OFF or KEEP.');
+      } else {
+        lines.push(`None of our plans on ${LABEL[route] || route} in that range is on sale right now, so nothing needs switching.`);
+      }
+    } else if (want.length) {
+      lines.push(`These plans of ours on ${LABEL[route] || route} in that range are switched OFF:`, '', ...want.slice(0, 20).map(line), '',
+        'Should we switch them back ON? Reply with ON or KEEP OFF.');
+    } else {
+      return;
+    }
+    const sock = _ctx.getSock(); if (!sock) return;
+    for (const ph of [COO_PHONE, '2348168867154']) { try { await sock.sendMessage(_ctx.toJid(ph), { text: _ctx.waSafe(lines.join('\n')) }); } catch (_) {} }
+    _logConvo({ kind: 'plan-switch-ask', route, who: m.pushName || null, text: String(text).slice(0, 300), off, range, plans: want.map((p) => p.planId) });
+    _ctx.log.info({ route, off, range, plans: want.length }, 'plan-switch-ask');
+  } catch (e) { try { _ctx.log.warn({ route, err: String(e?.message || e).slice(0, 120) }, 'plan-switch-ask-failed'); } catch (_) {} }
+}
+
 function _logGroupRead(m, route, text, ocr, refs) {
   try {
     fs.appendFileSync(READ_LOG, JSON.stringify({ at: new Date().toISOString(), route, id: m.key?.id || null, who: m.pushName || null,
@@ -865,6 +927,7 @@ export async function handleRouteInbound(m) {
     const named = Array.from(new Set([...namedOurs, ...phoneRefs]));
     if (phoneRefs.length && !m._hwReadText) m._hwReadText = text;
     _logGroupRead(m, route, text0, _ocr, named);
+    if (ORDER_ROUTES.includes(route) && text0) _askPlanSwitch(m, route, text0).catch(() => {}); // PLAN_SWITCH_ASK_14DEC2026
     refs = Array.from(new Set([...named, ...(named.length ? [] : refs)]));
     const isDm = routes[route].type === 'dm';
     // BILLER_REPLY_HANDLING_14NOV2026 (COO: the bot must respond to billers' replies). Any message in a
