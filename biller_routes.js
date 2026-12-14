@@ -552,12 +552,19 @@ async function _answerRetryAsk(m, route, refs, st) {
     }
   }
   const resent = new Set(((trig && trig.results) || []).filter((x) => x.action === 'resent').map((x) => x.ref));
+  // RETRY_ASK_SAY_WHY_14DEC2026 (COO 14 Dec): Samji wrote "Retry" on 3 MCD orders; two were not resent
+  // because a robot had already resent them once, and MCD's own answer was "Data plan not found or
+  // inactive". Say that, with their system's words, instead of "still processing at your end".
+  const whyOf = Object.fromEntries(((trig && trig.results) || []).map((x) => [x.ref, x.why || '']));
+  const saidOf = (r) => String((st[r] || {}).said || '').replace(/\s*Reprocessing transaction in \d+ secs\.?/i, '').trim();
   const who = _firstName(m);
   const line = (r) => {
     const s = (st[r] || {}).state;
     if (s === 'delivered') return resent.has(r) ? `${r} has gone through after we retried it.` : `${r} has already gone through on our side, so we have not resent it.`;
     if (s === 'refunded') return `${r} is closed on our side, so we have not resent it.`;
-    if (resent.has(r)) return `${r}: we have retried it on our side and will confirm here once it lands.`;
+    const said = saidOf(r);
+    if (resent.has(r)) return `${r}: we have retried it on our side and will confirm here once it lands.` + (said ? ` Your system's last answer was: "${said}".` : '');
+    if (/already resent/i.test(whyOf[r] || '')) return `${r}: we already resent it once and it did not go through.` + (said ? ` Your system answered: "${said}".` : '') + ' Please check it on your side and push it through, or reverse it if it cannot go through.';
     // RETRY_ASK_TIMEOUT_WORDING_13DEC2026 (COO 13 Dec): when the supplier check did not answer in time
     // (status timeout/error) we do NOT know their side, so never claim it is "processing at your end".
     if (!trig || trig.status !== 'done') return `${r}: noted, our team is checking it now and will update you here. We have not resent it yet, to avoid a double delivery.`;
