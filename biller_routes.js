@@ -738,11 +738,19 @@ async function _answerBiller(m, route, refs, st) {
   try {
     if (refs.length && _isRetryAsk(_textOf(m))) return await _answerRetryAsk(m, route, refs, st);
     const s0 = _read(SENT, { byMsg: {}, byRef: {} });
-    if (Date.now() - ((s0.lastAnswer || {})[route] || 0) < 10 * 60 * 1000) return;
-    // Claim the answer slot now, so a second message during the recheck wait does not answer twice.
-    s0.lastAnswer = s0.lastAnswer || {}; s0.lastAnswer[route] = Date.now(); _write(SENT, s0);
     const theirText = m._hwReadText || _textOf(m); // GROUP_READER_13DEC2026: includes text read from a picture
     const saysDone = _saysDone(route, theirText) || (!!m._hwReadText && CLAIM_DONE_RX.test(theirText) && !CLAIM_REVERSED_RX.test(theirText));
+    // BILLER_PROOF_INSIDE_WINDOW_16DEC2026 (COO 16 Dec: "The bot should respond to the screenshot Mdollas
+    // dropped on their group"). Mdollas wrote "Checking" (answered), then 2 min later posted a screenshot
+    // "It's was successful" and the 10-minute answer limit swallowed it. A screenshot, or a line saying it is
+    // done, now gets ONE answer inside the window (its own 10-minute slot), so proof is never left unanswered.
+    const inWindow = Date.now() - ((s0.lastAnswer || {})[route] || 0) < 10 * 60 * 1000;
+    const proof = _hasMedia(m) || saysDone;
+    const proofUsed = Date.now() - ((s0.lastProofAnswer || {})[route] || 0) < 10 * 60 * 1000;
+    if (inWindow && !(proof && !proofUsed)) return;
+    if (inWindow) { s0.lastProofAnswer = s0.lastProofAnswer || {}; s0.lastProofAnswer[route] = Date.now(); }
+    // Claim the answer slot now, so a second message during the recheck wait does not answer twice.
+    s0.lastAnswer = s0.lastAnswer || {}; s0.lastAnswer[route] = Date.now(); _write(SENT, s0);
     // BILLER_FIXED_TRIGGER_02DEC2026: they say it is done/fixed but we still show pending -> ask the
     // primary to verify at the supplier now and resend (once) whatever the supplier says failed.
     let trig = null;
